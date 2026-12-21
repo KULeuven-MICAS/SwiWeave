@@ -1,31 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-# Run the MoE example from the root of this checkout.
-.DEFAULT_GOAL := demo
+.DEFAULT_GOAL := simulate
 .DELETE_ON_ERROR:
-PYTHON ?= python3
-VERILATOR ?= verilator
-JOBS ?= 4
-SCHED_DIR := hw/scheduler
-SCHED_SRCS := $(addprefix $(SCHED_DIR)/,$(shell awk '/\.sv$$/ {print $$2}' $(SCHED_DIR)/Bender.yml))
-SCHED_SIM := build/scheduler/Vtb_scheduler
+SHELL := /bin/bash
+.SHELLFLAGS := -eo pipefail -c
 
-SWIGLU_FP := $(addprefix hw/swiglu/fp/,fpnew_pkg_snax.sv fpnew_classifier.sv \
-             fpnew_rounding.sv lzc.sv fp_add.sv fp_mul.sv)
-SWIGLU_SIM := build/swiglu/Vtb_swiglu
+.PHONY: deps simulate check-vlt
+deps:
+	bender checkout
+	git -C deps/snitch_cluster submodule update --init hw/chisel_acc/subprojects/chisel-float
 
-.PHONY: demo
-demo: $(SCHED_SIM) $(SWIGLU_SIM)
-	$(PYTHON) -u demo/moe.py
+simulate: soc-vlt
+	$(MAKE) check-vlt
 
-$(SCHED_SIM): $(SCHED_SRCS) $(SCHED_DIR)/Bender.yml demo/tb_scheduler.sv Makefile
-	mkdir -p build
-	$(VERILATOR) --binary --timing --assert -j $(JOBS) -Wno-fatal \
-		--top-module tb_scheduler --Mdir build/scheduler $(SCHED_SRCS) demo/tb_scheduler.sv
+check-vlt:
+	$(MAKE) run-soc SIMULATOR=occamy_chip.vlt
 
-$(SWIGLU_SIM): $(SWIGLU_FP) hw/swiglu/postprocess.sv demo/tb_swiglu.sv
-	mkdir -p build
-	$(VERILATOR) --binary --timing -j $(JOBS) -Wno-fatal \
-		--top-module tb_swiglu --Mdir build/swiglu $^
+# Check both the host's numerical comparison and the independent L3 exit status.
+.PHONY: run-soc
+run-soc:
+	cd target/sim/bin && rm -f uart_chip_0_0.log && ./$(SIMULATOR) $(SIM_ARGS) | tee simulation.log
+	cat target/sim/bin/uart_chip_0_0.log
+	grep -Fq 'SwiWeave MoE PASS (8 tasks, 32 assignments, 256 outputs)' target/sim/bin/uart_chip_0_0.log
+	grep -Fq 'All chips finished successfully' target/sim/bin/simulation.log
 
 # Full single-chip integration. The SoC generators use absolute file paths.
 CFG := $(CURDIR)/target/rtl/cfg/hemaia_moe.hjson
@@ -54,7 +50,7 @@ soc-compile:
 	$(MAKE) -C target/sim bin/occamy_chip.vsim CFG="$(CFG)"
 
 soc-run:
-	cd target/sim/bin && ./occamy_chip.vsim
+	$(MAKE) run-soc SIMULATOR=occamy_chip.vsim
 
 soc-vlt:
 	$(MAKE) apps
@@ -62,8 +58,7 @@ soc-vlt:
 	$(MAKE) rtl
 	$(MAKE) -C target/sim bin/occamy_chip.vlt CFG="$(CFG)"
 
-clean:
-	rm -rf build
+clean: clean-soc
 
 clean-soc:
 	$(MAKE) -C target/sw clean

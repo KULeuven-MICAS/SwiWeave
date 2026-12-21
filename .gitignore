@@ -1,7 +1,6 @@
+/target/sw/moe/build/
 /deps/
 /.bender/
-/Bender.lock
-/build/
 /tmp/
 .vscode/
 .venv/

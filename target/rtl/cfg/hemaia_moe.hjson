@@ -1,6 +1,6 @@
 {
     cfg_name: "hemaia_moe",
-    bender_target: ["cv64a6_imafdc_sv39", "occamy"],
+    bender_target: ["occamy", "exclude_first_pass_decoder"],
     hemaia_multichip: {
       chip_id_width: 8,
       router_to_soc_iw: 4,

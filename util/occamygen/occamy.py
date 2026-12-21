@@ -208,7 +208,7 @@ def get_cluster_cfg_list(occamy_cfg, cluster_cfg_dir):
     return get_cluster_cfg_list
 
 
-def generate_snitch(cluster_cfg_dir, snitch_path, xmx="8G", xms="8G", sw_only=False):
+def generate_snitch(cluster_cfg_dir, snitch_path, xmx="8G", xms="512M", sw_only=False):
     """Regenerate snax artifacts for every cluster hjson in cluster_cfg_dir.
 
     sw_only=True invokes snax's `sw-snax-gen` target instead of `rtl-gen`,

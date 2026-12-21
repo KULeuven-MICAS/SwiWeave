@@ -1,127 +1,176 @@
 # SwiWeave
 
 SwiWeave is a four-cluster SoC for mixture-of-experts (MoE) inference. This
-repository contains the load-aware scheduler, the dual-VersaCore SwiGLU
-datapath, their HeMAiA integration, and one synthetic top-2 MoE example.
+repository includes the load-aware hardware scheduler, the dual-VersaCore
+SwiGLU datapath, the SoC integration and one self-checking MoE layer.
 
-## Run the example
+## RTL architecture
 
-Use Linux or WSL2. From the repository root, with GNU Make, a C++20 compiler,
-Python 3 and Verilator 5 installed, run
+The [single-chip configuration](target/rtl/cfg/hemaia_moe.hjson) places
+one CVA6 host with an Ara vector unit, a hardware MoE scheduler and four
+identical SNAX clusters on an Occamy-based SoC. The host computes the
+top-2 routes. The scheduler decides how to distribute the routed rows
+between two clusters. Each cluster executes the matrix products and
+activation locally.
+
+```mermaid
+flowchart TB
+    H["CVA6 host + Ara"]
+    N["64-bit AXI fabric"]
+    S["MoE scheduler<br/>descriptor window and task FIFO"]
+    P["Boot ROM, CLINT and UART"]
+    W["512-bit AXI fabric"]
+    M["32 MiB shared SRAM<br/>16 banks"]
+    I["System iDMA"]
+    Q["Cluster quadrant"]
+    H <--> N
+    N <-->|"loads and task words"| S
+    N <--> P
+    N <-->|"width conversion"| W
+    N -->|"configuration"| I
+    I <--> W
+    W <--> M
+    N <-->|"control and host access"| Q
+    W <-->|"bulk transfers"| Q
+    Q --- C0["C0 · shared"]
+    Q --- C1["C1 · shared"]
+    Q --- C2["C2 · routed"]
+    Q --- C3["C3 · routed"]
+```
+
+### Scheduling and dispatch
+
+The [AXI register bridge](hw/occamy/moe/scheduler.sv.tpl) maps the
+[scheduler](hw/scheduler/moe_scheduler_reg_wrapper.sv) at `0x05010000`.
+The host writes the expert counts and their aggregate statistics. The
+[round engine](hw/scheduler/sched_distilled_round_engine.sv) evaluates
+candidate assignments and compares their predicted completion times.
+The [scheduler core](hw/scheduler/moe_scheduler_core.sv) commits the
+selected work to a FIFO. The host reads events at offset `0x28` and
+[64-bit task words](hw/scheduler/sched_task_word_pack.sv) at `0x30`.
+
+Each task identifies an expert, a contiguous range of its rows, a routed
+cluster and a local execution slot. The [host](target/sw/moe/src/main.c)
+uses these fields to dispatch work through a mailbox in each cluster's
+local memory. It wakes the compute hart through the cluster interrupt
+controller. The [RV32 worker](target/sw/moe/device/worker.c) programs
+the accelerator through local CSRs.
+
+### Inside one cluster
+
+Each [cluster](hw/swiglu/cluster.hjson) has two RV32 Snitch cores, one
+attached to the accelerator and one to xDMA. A sparse interconnect joins
+the cores, streamer and DMA ports to 8 MiB of tightly coupled data memory
+(TCDM) split across 64 banks. The TCDM windows start at `0x10000000`,
+`0x11000000`, `0x12000000` and `0x13000000` for C0 through C3.
+
+```mermaid
+flowchart LR
+    T["Local TCDM"] --> A["Activation reader"]
+    T --> B0["Weight reader 0"]
+    T --> B1["Weight reader 1"]
+    A --> V0["VersaCore 0"]
+    A --> V1["VersaCore 1"]
+    B0 --> V0
+    B1 --> V1
+    V0 --> F["Four-lane FP32 postprocessing"]
+    V1 --> F
+    F -->|"FP16"| D["Output writers"]
+    D --> T
+```
+
+The [dual-VersaCore shell](hw/swiglu/dual_versacore.sv) broadcasts FP16
+activations to two 256-MAC arrays with independent signed INT4 weights.
+Each array supports spatial shapes `8×8×4`, `4×8×8` and `2×8×16`.
+The [postprocessor](hw/swiglu/postprocess.sv) connects the two passes
+through an FP16 intermediate stored in TCDM.
+
+| Mode | VersaCore 0 | VersaCore 1 | Writeback |
+| --- | --- | --- | --- |
+| 0 · Gate and up | Gate projection | Up projection | Writer 0 stores `SiLU(gate) × up` |
+| 1 · Down | First output columns | Remaining output columns | Writers 0 and 1 store the two projections independently |
+
+### MoE example
+
+The [example](target/sw/moe) runs 16 tokens through two shared experts
+on C0 and C1 and eight top-2 routed experts on C2 and C3. The host
+stages tiles in TCDM with loads and stores. The [kernel](target/sw/moe/device/swiglu.c)
+uses the `4×8×8` shape for both modes and waits for each tile to finish.
+The host combines the shared and weighted routed outputs and checks
+all 256 values against a [generated reference](target/sw/moe/src/generate.py)
+with an absolute tolerance of `1e-4`. The 32 assignments in the UART
+message count routed rows only.
+
+## Run the full SoC simulation
+
+Start a shell in the HeMAiA build image from the
+repository root. The image provides Bender, the RISC-V toolchain, Python
+dependencies, Java, sbt, Verilator and a C++ compiler.
 
 ```sh
-make demo
+docker run --rm -it -v "$PWD:/work/src" -w /work/src \
+  --entrypoint /bin/bash ghcr.io/kuleuven-micas/hemaia:main
 ```
 
-On Ubuntu 24.04 the prerequisites are available with
-`sudo apt install build-essential python3 verilator`. The demo was tested with
-Verilator 5.020, GCC 13 and Python 3.12. It uses only the Python standard
-library and builds from the local sources. No model download or RISC-V
-toolchain is needed. Use `make demo JOBS=2` to limit compiler parallelism.
+Podman works with the same arguments. Inside the container, run
 
-The first run builds two Verilator executables. Verilator 5.020 reports
-width, latch and combinational-path warnings in the upstream RTL. The build
-leaves these visible and treats them as nonfatal. The example prints the
-cluster, local slot and expert row range for each task. A successful run
-ends with
-
-```text
-PASS SwiWeave MoE tokens=16 experts=8 assignments=32 tasks=8 max_abs_error=0
+```sh
+make deps
+make simulate VLT_JOBS=4
 ```
 
-All inputs, weights and intermediate files are generated locally. Run
-`make clean` to remove `build/`.
+The first build needs network access to the repositories in
+[Bender.lock](Bender.lock), the Chisel floating-point submodule and Maven
+dependencies. Keep the checkout at the same path between builds. Decrease
+`VLT_JOBS` to limit the number of concurrent C++ compiler processes.
 
-## What runs in hardware
+`make simulate` builds the CVA6 host program and its embedded RV32 worker,
+generates the boot ROM, SNAX clusters, memory system and SoC RTL, then
+compiles and runs the SystemVerilog test harness with Verilator. The
+testbench preloads the program into 16 SRAM banks and boots the chip.
 
-The example uses 16 tokens, eight routed experts, two distinct experts per
-token, a model width of 16 and a hidden width of 8. The synthetic routing
-assigns `[10, 7, 5, 4, 2, 2, 1, 1]` rows to experts 0 through 7.
+A passing run requires both of these messages in the current run's logs.
 
-1. [The scheduler testbench](demo/tb_scheduler.sv) drives the register
-   interface of the scheduler RTL with both weight caches empty. It reads
-   64-bit task words from the hardware FIFO into `build/tasks.txt`.
-2. [The driver](demo/moe.py) checks task coverage and per-cluster slot order.
-   It gathers rows in the scheduled order and computes the gate and up
-   projections with FP16 inputs and packed signed INT4 weights in Python.
-3. [The SwiGLU testbench](demo/tb_swiglu.sv) streams the projections through
-   the four-lane FP32 SiLU, multiply and FP16 writeback RTL. It stalls the
-   streams and checks each stage bit for bit.
-4. Python reads the actual FP16 writeback, performs the down projection and
-   combines the two weighted contributions per token. It compares all 256
-   output elements with a separate token-by-token calculation.
-
-The demo exercises the scheduler and the SwiGLU postprocessing RTL. The GEMM
-arrays, physical scratchpad layout, DMA and host execution are outside this
-simulation. It produces a functional check, with no SoC timing estimates.
-
-## RTL sources
-
-| Path | Contents |
+| Log under `target/sim/bin/` | Required message |
 | --- | --- |
-| [hw/scheduler](hw/scheduler) | Scheduler core, candidate evaluation, task packing and register wrapper |
-| [hw/swiglu](hw/swiglu) | Dual-GEMM shell, FP32 postprocessing, FP16 conversion and cluster configuration |
-| [hw/occamy/moe](hw/occamy/moe) | AXI-to-register interface at `0x05010000` |
-| [target/rtl/cfg/hemaia_moe.hjson](target/rtl/cfg/hemaia_moe.hjson) | Single-chip configuration with four clusters, 8 MiB of L1 per cluster and 32 MiB of shared SRAM |
-| [target/sw/host/apps/host_only/single_chip/moe_demo](target/sw/host/apps/host_only/single_chip/moe_demo) | CVA6 software that submits the same eight expert counts and checks the task stream |
+| `uart_chip_0_0.log` | `SwiWeave MoE PASS (8 tasks, 32 assignments, 256 outputs)` |
+| `simulation.log` | `All chips finished successfully` |
 
-The full design uses [SNAX](https://github.com/wenbo-li-ee/snax_cluster/tree/e114fb5540b60f6b8ee04b4c9851df883ec97869)
-to elaborate the two VersaCore instances, streamers and cluster wrappers.
-The [cluster configuration](hw/swiglu/cluster.hjson) selects FP16 × INT4
-and three spatial shapes. [Bender.yml](Bender.yml) selects the local SwiGLU
-shell and scheduler alongside the generated modules.
+The first message comes from the CVA6 after the output comparison. The
+second requires a successful exit status in the final 32 bits of L3 at
+`0x81fffffc`. A timeout, missing message or nonzero program exit fails the
+run. The default timeout is 20 million reference clock cycles. Override it
+with `SIM_ARGS=+max_cycles=40000000` if needed.
 
-## Optional SoC simulation
+To rebuild just the workload and run it on an existing Verilator model,
+use `make apps && make check-vlt`. Use `make clean` to remove generated
+application, SoC and simulator files. For Questa, run `make soc-prepare`,
+then `make soc-compile` and `make soc-run` with a licensed installation
+at the same checkout path.
 
-The same routing example can exercise the MMIO interface from CVA6.
-The host checks that the scheduled ranges cover all 32 assignments exactly
-once. This program stops after scheduling and does not launch expert GEMMs.
+## IP acknowledgments
 
-Use a Linux checkout at an absolute path without spaces. The HeMAiA build
-environment provides Bender, the RISC-V cross compiler, Python generator
-dependencies, Java and sbt. For example, from a Linux checkout, start the
-upstream build image with the same path inside and outside the container.
-
-```sh
-docker run --rm -it -v "$PWD:$PWD" -w "$PWD" ghcr.io/kuleuven-micas/hemaia:main
-```
-
-Prepare the dependencies and RTL in the build environment. Access to the
-repositories listed in [Bender.yml](Bender.yml) and [Bender.local](Bender.local)
-is required. The Chisel floating-point submodule must be present in SNAX.
-
-```sh
-bender checkout
-git -C deps/snitch_cluster submodule update --init hw/chisel_acc/subprojects/chisel-float
-make soc-prepare
-```
-
-This stages the host image in 16 SRAM banks, builds the simulation ROM,
-generates RTL and writes the Questa compile script. In a shell with Questa
-available at the same checkout path, run
-
-```sh
-make soc-compile
-make soc-run
-```
-
-Look for `SwiWeave MoE scheduler PASS` in
-`target/sim/bin/uart_chip_0_0.log` and `All chips finished successfully`
-in the simulator output. Use `make clean-soc` to remove local SoC build
-outputs. The standalone Verilator demo is the verified simulation path.
-The SoC templates and RISC-V binaries have been built separately. Full SoC
-elaboration and simulation remain unverified.
-
-## Attribution and licenses
+We gratefully acknowledge **ETH Zürich** and the **University of Bologna**
+for the open-source hardware IP developed through the
+[PULP Platform](https://github.com/pulp-platform). SwiWeave builds on the
+[Occamy](hw/occamy) SoC architecture,
+[CVA6](https://github.com/openhwgroup/cva6) host core,
+[Ara](https://github.com/pulp-platform/ara) vector unit,
+[Snitch](https://github.com/pulp-platform/snitch) clusters and PULP
+infrastructure, including AXI, common cells, register interfaces and iDMA.
+We thank the original authors and maintainers for making these designs
+available.
 
 The SoC integration derives from
 [HeMAiA](https://github.com/KULeuven-MICAS/HeMAiA/tree/5e809cf2b35dcb324bf7bf84e5e00bca599da77b).
 The scheduler derives from
 [HW_Scheduler](https://github.com/roundeodo/HW_Scheduler/tree/d5ad95ce1a62e3cecc557d292793ab7e4109b29d).
-The shell and cluster configuration derive from the SNAX revision above.
-The floating-point primitives come from
+[SNAX](https://github.com/wenbo-li-ee/snax_cluster/tree/e114fb5540b60f6b8ee04b4c9851df883ec97869)
+generates the VersaCores, streamers and cluster wrappers from the
+[cluster configuration](hw/swiglu/cluster.hjson). The floating-point
+primitives derive from
 [chisel-float](https://github.com/KULeuven-MICAS/chisel-float/tree/8b0b24b29c9ddb2594b331eb551af923fa6f05fd).
 
 See [hw/LICENSE](hw/LICENSE) for the Solderpad Hardware License 0.51 and
-[LICENSE](LICENSE) for Apache 2.0. Individual source headers and vendored
-licenses apply to their respective files.
+[LICENSE](LICENSE) for Apache 2.0. Upstream copyright notices, source
+headers and vendored licenses apply to their respective files.

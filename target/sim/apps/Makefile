@@ -8,7 +8,7 @@
 SW_DIR := ../../sw
 CFG ?= $(abspath ../../rtl/cfg/hemaia_moe.hjson)
 APP := moe_demo
-APP_DIR := $(SW_DIR)/host/apps/host_only/single_chip/$(APP)/build
+APP_DIR := $(SW_DIR)/moe/build
 IMAGE_DIR := ../bin/app_chip_0_0
 
 .PHONY: apps clean-apps

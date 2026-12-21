@@ -13,7 +13,7 @@
 ROOT := ../..
 BENDER ?= bender
 CFG ?= $(ROOT)/target/rtl/cfg/hemaia_moe.hjson
-APP_DIR := host/apps/host_only/single_chip/moe_demo
+APP_DIR := moe
 GEN := shared/platform/generated
 TPL := shared/platform/template
 OCCAMYGEN := $(ROOT)/util/occamygen/occamygen.py
@@ -25,7 +25,7 @@ IDMA_ROOT := $(shell $(BENDER) path idma)
 REGGEN := $(shell $(BENDER) path register_interface)/vendor/lowrisc_opentitan/util/regtool.py
 include $(ROOT)/util/cluster_cfg.mk
 endif
-# The host programs the scheduler via MMIO. No device GEMM library is needed.
+# The host and the embedded Snitch worker share the generated address map.
 OCCAMYGEN_INPUTS = $(CLUSTER_CFG_INPUTS) $(OCCAMYGEN) $(ROOT)/util/occamygen/occamy.py \
                    $(ROOT)/docs/schema/occamy.schema.json
 .SECONDEXPANSION:

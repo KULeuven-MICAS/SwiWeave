@@ -7,7 +7,9 @@ VLIB ?= vlib
 VLT ?= verilator
 VLT_JOBS ?= 4
 
-RTL_BENDER := $(BENDER_TARGETS) -t rtl -t hemaia -t simulation_hemaia
+# The SoC generates its own CLINT and uses the HeMAiA CVA6 configuration
+# with the Ara decoder. Including the upstream defaults shadows these modules.
+RTL_BENDER := $(BENDER_TARGETS) -t rtl -t hemaia -t simulation_hemaia -e clint
 VSIM_BENDER := $(RTL_BENDER) -t test -t vsim
 VLT_BENDER := $(RTL_BENDER)
 

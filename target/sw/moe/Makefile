@@ -6,7 +6,7 @@
 .DELETE_ON_ERROR:
 .PHONY: all clean
 
-SW := ../../../../..
+SW := ..
 HOST := $(SW)/host/runtime
 SHARED := $(SW)/shared/runtime
 PLATFORM := $(SW)/shared/platform/generated
