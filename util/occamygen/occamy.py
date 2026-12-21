@@ -1,0 +1,929 @@
+# Copyright 2020 ETH Zurich and University of Bologna.
+# Licensed under the Apache License, Version 2.0, see LICENSE for details.
+# SPDX-License-Identifier: Apache-2.0
+
+import subprocess
+import os
+import sys
+import math
+from pathlib import Path
+import hjson
+from jsonref import JsonRef
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from resolve_cluster_cfg import bingo_scheduler_enabled  # noqa: E402
+
+sys.path.append(str(Path(__file__).parent /
+                '../../deps/snitch_cluster/util/clustergen'))
+from cluster import Generator, PMA, PMACfg, SnitchCluster, clog2  # noqa: E402
+
+
+# Extra CLINT MSIP (software-interrupt) targets beyond the real harts. The bingo HW
+# manager's DVFS notifier needs one dedicated MSIP bit to ring the host: it is an
+# interrupt *source*, not a core, so it is counted separately from the hart count and
+# appended after the harts in the MSIP / mtip / msip vectors and the CLINT NumCores.
+NR_HW_MANAGER_IPI = 1
+
+
+def configure_bingo_scheduler(occamy_cfg, cluster_generators):
+    """Keep the scheduler's protocol geometry separate from physical cores."""
+    quadrant = occamy_cfg.get("s1_quadrant", {})
+    scheduler = occamy_cfg.setdefault("bingo_scheduler", {})
+    scheduler.setdefault("enabled", bingo_scheduler_enabled(occamy_cfg))
+    scheduler.setdefault("enable_dvfs", scheduler["enabled"])
+    scheduler["enable_dvfs"] &= scheduler["enabled"]
+    # The Brugge two-cluster protocol has two Snitch slots and a host slot in
+    # each logical row. The host is wired only in row zero.
+    physical_clusters = len(cluster_generators)
+    physical_cores = cluster_generators[0].cfg["nr_cores"] if physical_clusters else 0
+    scheduler.setdefault("num_clusters", physical_clusters or 2)
+    scheduler.setdefault("num_cores_per_cluster", physical_cores + 1 if physical_clusters else 3)
+    scheduler.setdefault("dep_tag_width", quadrant.get("dep_tag_width", 4))
+
+    if scheduler["enabled"]:
+        num_clusters = scheduler["num_clusters"]
+        num_cores = scheduler["num_cores_per_cluster"]
+        if num_clusters < physical_clusters or num_cores <= physical_cores:
+            raise ValueError("Bingo logical topology must accommodate all physical clusters and the CVA6 slot")
+        chip_id_width = occamy_cfg["hemaia_multichip"]["chip_id_width"]
+        # Conditional execution, type, task ID and the two dependency control fields.
+        control_width = 7 + 2 + 12 + 3
+        desc_width = (control_width + 2 * chip_id_width
+                      + 2 * max(1, clog2(num_clusters)) + max(1, clog2(num_cores))
+                      + 2 * num_cores + 2 * scheduler["dep_tag_width"])
+        if desc_width > 64:
+            raise ValueError(f"Bingo task descriptor has {desc_width} bits, exceeding the 64-bit wire format")
+
+
+def get_bingo_kwargs(occamy_cfg, cluster_generators):
+    scheduler = occamy_cfg["bingo_scheduler"]
+    has_clusters = bool(cluster_generators)
+    quadrant = occamy_cfg.get("s1_quadrant", {})
+    return {
+        "has_scheduler": scheduler["enabled"],
+        "bingo_enabled": scheduler["enabled"],
+        "has_bingo_cfg": has_clusters or scheduler["enabled"],
+        "bingo_has_cfg": has_clusters or scheduler["enabled"],
+        "bingo_enable_dvfs": scheduler["enable_dvfs"],
+        "bingo_num_clusters": scheduler["num_clusters"],
+        "bingo_num_cores_per_cluster": scheduler["num_cores_per_cluster"],
+        "bingo_dep_tag_width": scheduler["dep_tag_width"],
+        "bingo_chip_id_width": occamy_cfg["hemaia_multichip"]["chip_id_width"],
+        "bingo_done_queue_base": quadrant.get("quad_axi_lite_base_addr", 0x0A000000),
+        "bingo_cfg_base": quadrant.get("quad_axi_lite_narrow_base_addr", 0x0B000000),
+    }
+
+
+def nr_harts_per_chiplet(occamy_cfg, cluster_generators):
+    """Number of RISC-V harts on one chiplet: host CVA6 (+1) plus the snitch cores.
+    This is the honest core count; the HW-manager DVFS doorbell(s) are extra MSIP
+    targets appended AFTER these harts (see NR_HW_MANAGER_IPI). The first such
+    doorbell therefore sits at MSIP bit index == this hart count."""
+    nr_cores_quadrant = sum(cg.cfg["nr_cores"] for cg in cluster_generators)
+    return occamy_cfg["nr_s1_quadrant"] * nr_cores_quadrant + 1
+
+
+def nr_clint_targets(occamy_cfg, cluster_generators):
+    nr_harts = nr_harts_per_chiplet(occamy_cfg, cluster_generators)
+    return nr_harts + (NR_HW_MANAGER_IPI if occamy_cfg["bingo_scheduler"]["enable_dvfs"] else 0)
+
+
+def read_json_file(file):
+    try:
+        srcfull = file.read()
+        obj = hjson.loads(srcfull, use_decimal=True)
+        obj = JsonRef.replace_refs(obj)
+    except ValueError:
+        raise SystemExit(sys.exc_info()[1])
+    return obj
+
+
+def generate_pma_cfg(occamy_cfg):
+    pma_cfg = PMACfg()
+    addr_width = occamy_cfg["addr_width"]
+    # Make Wide SPM cacheable
+    pma_cfg.add_region_length(PMA.CACHED,
+                              occamy_cfg["spm_wide"]["address"],
+                              occamy_cfg["spm_wide"]["length"],
+                              addr_width)
+    # Make the SPM cacheable
+    pma_cfg.add_region_length(PMA.CACHED,
+                              occamy_cfg["spm_narrow"]["address"],
+                              occamy_cfg["spm_narrow"]["length"],
+                              addr_width)
+    # Make the boot ROM cacheable
+    pma_cfg.add_region_length(PMA.CACHED,
+                              occamy_cfg["peripherals"]["rom"]["address"],
+                              occamy_cfg["peripherals"]["rom"]["length"],
+                              addr_width)
+    return pma_cfg
+
+
+def check_occamy_cfg(occamy_cfg):
+    occamy_root = (Path(__file__).parent / "../../").resolve()
+    snitch_root = (Path(__file__).parent /
+                   "../../deps/snitch_cluster").resolve()
+    schema = occamy_root / "docs/schema/occamy.schema.json"
+    remote_schemas = [occamy_root / "docs/schema/axi_xbar.schema.json",
+                      occamy_root / "docs/schema/axi_tlb.schema.json",
+                      occamy_root / "docs/schema/address_range.schema.json",
+                      occamy_root / "docs/schema/peripherals.schema.json",
+                      snitch_root / "docs/schema/snitch_cluster.schema.json"]
+    generator_obj = Generator(schema, remote_schemas)
+    generator_obj.validate(occamy_cfg)
+
+
+
+def get_cluster_generators(occamy_cfg, cluster_cfg_dir):
+    if not occamy_cfg["clusters"]:
+        return []
+    cluster_generators = list()
+    pma_cfg = generate_pma_cfg(occamy_cfg)
+    cluster_name_list = occamy_cfg["clusters"]
+    for cluster_name in cluster_name_list:
+        cluster_cfg_path = cluster_cfg_dir / f"{cluster_name}.hjson"
+        with open(cluster_cfg_path, 'r') as file:
+            cluster_cfg = read_json_file(file)
+        # Now cluster_cfg has three field
+        # cluster, dram, clint
+        # We only need the cluster
+        cluster_cfg = cluster_cfg["cluster"]
+        # Add some field
+        cluster_processing(cluster_cfg, occamy_cfg)
+        cluster_obj = SnitchCluster(cluster_cfg, pma_cfg)
+        cluster_add_mem(cluster_obj, occamy_cfg)
+        cluster_generators.append(cluster_obj)
+    return cluster_generators
+
+
+def check_and_fix_occamy_xbar_id_width(occamy_cfg, cluster_generators):
+    if not cluster_generators:
+        return
+    # We take the cluster axi parameters from the first cluster
+    cluster_cfg = cluster_generators[0].cfg
+    # This is from line 78 of snitch_cluster/hw/snitch_cluster/src/snitch_cluster_wrapper.sv.tpl
+    # localparam int unsigned NrMasters = 3;
+    cluster_narrow_num_masters = 3
+    # This is from line 81 of snitch_cluster/hw/snitch_cluster/src/snitch_cluster_wrapper.sv.tpl
+    # localparam int unsigned NrDmaMasters = 3 + ${cfg['nr_hives']};
+    cluster_wide_num_masters = 3 + cluster_cfg["nr_hives"]
+
+    # cluster id/width
+    cluster_narrow_in_id_width = cluster_cfg["id_width_in"]
+    cluster_narrow_out_id_width = cluster_narrow_in_id_width + \
+        clog2(cluster_narrow_num_masters)
+    cluster_narrow_user_width = cluster_cfg["user_width"]
+    cluster_wide_in_id_width = cluster_cfg["dma_id_width_in"]
+    cluster_wide_out_id_width = cluster_wide_in_id_width + \
+        clog2(cluster_wide_num_masters)
+    cluster_wide_user_width = cluster_cfg["dma_user_width"]
+
+    # quadrant id/width
+    # Derive the quadrant_narrow_xbar_id from the cluster cfg
+    occamy_cfg["s1_quadrant"]["narrow_xbar_slv_id_width"] = cluster_narrow_out_id_width
+    # Derive the quadrant_narrow_xbar_user from the cluster cfg
+    occamy_cfg["s1_quadrant"]["narrow_xbar_slv_user_width"] = cluster_narrow_user_width
+    # Derive the quadrant_wide_xbar_id from the cluster cfg
+    occamy_cfg["s1_quadrant"]["wide_xbar_slv_id_width"] = cluster_wide_out_id_width
+    # Derive the quadrant_wide_xbar_user from the cluster cfg
+    occamy_cfg["s1_quadrant"]["wide_xbar_slv_user_width"] = cluster_wide_user_width
+    # Compute the quad xbar out id
+    num_clusters = len(occamy_cfg["clusters"])
+    quad_narrow_xbar_out_id = occamy_cfg["s1_quadrant"]["narrow_xbar_slv_id_width"] + clog2(num_clusters+1)
+    quad_wide_xbar_out_id = occamy_cfg["s1_quadrant"]["wide_xbar_slv_id_width"] + clog2(num_clusters+1)
+
+    # soc id/width
+    # occamy_cfg["narrow_xbar_slv_id_width"] = quad_narrow_xbar_out_id
+    occamy_cfg["narrow_xbar_slv_user_width"] = occamy_cfg["s1_quadrant"]["narrow_xbar_slv_user_width"]
+    # occamy_cfg["wide_xbar_slv_id_width"] = quad_wide_xbar_out_id + (
+    #         1 if occamy_cfg["s1_quadrant"].get("ro_cache_cfg") else 0)
+    occamy_cfg["wide_xbar_slv_user_width"] = occamy_cfg["s1_quadrant"]["wide_xbar_slv_user_width"]
+
+
+def get_cluster_cfg_list(occamy_cfg, cluster_cfg_dir):
+    cluster_name_list = occamy_cfg["clusters"]
+    get_cluster_cfg_list = list()
+    for cluster_name in cluster_name_list:
+        get_cluster_cfg_list.append(cluster_cfg_dir / f"{cluster_name}.hjson")
+    return get_cluster_cfg_list
+
+
+def generate_snitch(cluster_cfg_dir, snitch_path, xmx="8G", xms="8G", sw_only=False):
+    """Regenerate snax artifacts for every cluster hjson in cluster_cfg_dir.
+
+    sw_only=True invokes snax's `sw-snax-gen` target instead of `rtl-gen`,
+    which runs the lightweight StreamerSwHeaderGen entry point and only
+    emits SW-facing headers (e.g. streamer_csr_addr_map.h). No SystemVerilog
+    is produced; re-enables keeping DISABLE_HEADER_GEN off.
+    """
+    cluster_cfg_dir = set(cluster_cfg_dir)
+    env = os.environ.copy()
+    jvm_args = f"-Xms{xms} -Xmx{xmx}"
+
+    # Ensure JVM memory settings reach whatever launcher is used (sbt/coursier/mill/java)
+    for var in (
+        "JAVA_OPTS",
+        "SBT_OPTS",
+        "JVM_OPTS",
+        "MILL_OPTS",
+        "COURSIER_JVM_ARGS",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "FIRRTL_JAVA_ARGS",
+    ):
+        env[var] = f"{jvm_args} {env.get(var, '')}".strip()
+
+    make_target = "sw-snax-gen" if sw_only else "rtl-gen"
+    # In sw_only mode we *want* the header generated, so drop the suppression.
+    disable_header_gen = "false" if sw_only else "true"
+
+    for cfg in cluster_cfg_dir:
+        try:
+            subprocess.check_call(
+                [
+                    "make",
+                    "-C",
+                    f"{snitch_path}/target/snitch_cluster",
+                    f"CFG_OVERRIDE={cfg}",
+                    f"DISABLE_HEADER_GEN={disable_header_gen}",
+                    make_target,
+                ],
+                env=env,
+            )
+        except subprocess.CalledProcessError:
+            print("Error! SNAX gen fails. Check the log.")
+            raise
+
+
+def generate_wrappers(cluster_generators, out_dir):
+    for cluster_generator in cluster_generators:
+        cluster_name = cluster_generator.cfg["name"]
+        with open(out_dir / f"{cluster_name}_wrapper.sv", "w") as f:
+            f.write(cluster_generator.render_wrapper())
+
+
+def generate_memories(cluster_generators, out_dir):
+    for cluster_generator in cluster_generators:
+        cluster_name = cluster_generator.cfg["name"]
+        with open(out_dir / f"{cluster_name}_memories.json", "w") as f:
+            f.write(cluster_generator.memory_cfg())
+
+def cluster_processing(cluster_cfg, occamy_cfg):
+    # in snith_cluster_wrapper.sv.tpl
+    # % if not cfg['tie_ports']:
+    #   //-----------------------------
+    #   // Cluster base addressing
+    #   //-----------------------------
+    #   input  logic [9:0]                             hart_base_id_i,
+    #   input  logic [${cfg['addr_width']-1}:0]        cluster_base_addr_i,
+    # % endif
+    # This is to make sure the hartid is exposed to wrapper
+    cluster_cfg["tie_ports"] = False
+
+    # Overwrite boot address with base of bootrom
+    cluster_cfg["boot_addr"] = occamy_cfg["peripherals"]["rom"]["address"]
+    cluster_cfg["cluster_base_expose"] = True
+    # # Set the cluster base addr as 0x1000_0000
+    # cluster_cfg["cluster_base_addr"] = 268435456
+    # # Set the cluster base offset as 0x0004_000
+    # cluster_cfg["cluster_base_offset"] = 262144
+    # Set the cluster base id as 1
+    cluster_cfg["cluster_base_hartid"] = 1
+    # Set the enable_debug to false, since we do not need snitch debugging in occamy
+    cluster_cfg["enable_debug"] = False
+    # Set the vm_support to false, since do not need snitch (core-internal) virtual memory support
+    cluster_cfg["vm_support"] = False
+
+
+def cluster_add_mem(cluster_obj, occamy_cfg):
+
+    # Add Cache to cluster mem
+    if "ro_cache_cfg" in occamy_cfg["s1_quadrant"]:
+        ro_cache = occamy_cfg["s1_quadrant"]["ro_cache_cfg"]
+        ro_tag_width = occamy_cfg["addr_width"] - clog2(
+            ro_cache['width'] // 8) - clog2(ro_cache['count']) + 3
+        cluster_obj.add_mem(ro_cache["count"],
+                            ro_cache["width"],
+                            desc="ro cache data",
+                            byte_enable=False,
+                            speed_optimized=True,
+                            density_optimized=True)
+        cluster_obj.add_mem(ro_cache["count"],
+                            ro_tag_width,
+                            desc="ro cache tag",
+                            byte_enable=False,
+                            speed_optimized=True,
+                            density_optimized=True)
+    cluster_obj.add_mem(occamy_cfg["spm_narrow"]["length"] // 8,
+                        64,
+                        desc="SPM Narrow",
+                        speed_optimized=False,
+                        density_optimized=True)
+
+    cluster_obj.add_mem(occamy_cfg["spm_wide"]["length"] // 64,
+                        512,
+                        desc="SPM Wide",
+                        speed_optimized=False,
+                        density_optimized=True)
+
+    # CVA6
+    cluster_obj.add_mem(256,
+                        128,
+                        desc="cva6 data cache array",
+                        byte_enable=True,
+                        speed_optimized=True,
+                        density_optimized=False)
+    cluster_obj.add_mem(256,
+                        128,
+                        desc="cva6 instruction cache array",
+                        byte_enable=True,
+                        speed_optimized=True,
+                        density_optimized=False)
+    cluster_obj.add_mem(256,
+                        44,
+                        desc="cva6 data cache tag",
+                        byte_enable=True,
+                        speed_optimized=True,
+                        density_optimized=False)
+    cluster_obj.add_mem(256,
+                        45,
+                        desc="cva6 instruction cache tag",
+                        byte_enable=True,
+                        speed_optimized=True,
+                        density_optimized=False)
+    cluster_obj.add_mem(256,
+                        64,
+                        desc="cva6 data cache valid and dirty",
+                        byte_enable=True,
+                        speed_optimized=True,
+                        density_optimized=False)
+
+
+def am_connect_soc_lite_periph_xbar(am, am_soc_axi_lite_periph_xbar, occamy_cfg):
+    ########################
+    # Periph AXI Lite XBar #
+    ########################
+
+    # AM
+    nr_soc_axi_lite_peripherals = len(
+        occamy_cfg["peripherals"]["axi_lite_peripherals"])
+    am_soc_axi_lite_peripherals = []
+
+    for p in range(nr_soc_axi_lite_peripherals):
+        if "address" in occamy_cfg["peripherals"]["axi_lite_peripherals"][p]:
+            am_soc_axi_lite_peripherals.append(
+                am.new_leaf(
+                    occamy_cfg["peripherals"]["axi_lite_peripherals"][p]["name"],
+                    occamy_cfg["peripherals"]["axi_lite_peripherals"][p]["length"],
+                    occamy_cfg["peripherals"]["axi_lite_peripherals"][p]["address"]
+                ).attach_to(am_soc_axi_lite_periph_xbar)
+            )
+    return am_soc_axi_lite_peripherals
+
+
+def am_connect_soc_lite_narrow_periph_xbar(am, am_soc_axi_lite_narrow_periph_xbar, occamy_cfg):
+    ##########################
+    # AM: Periph Regbus XBar #
+    ##########################
+    nr_soc_axi_lite_narrow_peripherals = len(
+        occamy_cfg["peripherals"]["axi_lite_narrow_peripherals"])
+    am_soc_axi_lite_narrow_peripherals = []
+
+    for p in range(nr_soc_axi_lite_narrow_peripherals):
+        am_soc_axi_lite_narrow_peripherals.append(
+            am.new_leaf(
+                occamy_cfg["peripherals"]["axi_lite_narrow_peripherals"][p]["name"],
+                occamy_cfg["peripherals"]["axi_lite_narrow_peripherals"][p]["length"],
+                occamy_cfg["peripherals"]["axi_lite_narrow_peripherals"][p]["address"]
+            ).attach_to(am_soc_axi_lite_narrow_periph_xbar)
+        )
+    # add bootrom seperately
+    am_bootrom = am.new_leaf(
+        "bootrom",
+        occamy_cfg["peripherals"]["rom"]["length"],
+        occamy_cfg["peripherals"]["rom"]["address"]).attach_to(am_soc_axi_lite_narrow_periph_xbar)
+    # add clint seperately
+    am_clint = am.new_leaf(
+        "clint",
+        occamy_cfg["peripherals"]["clint"]["length"],
+        occamy_cfg["peripherals"]["clint"]["address"]).attach_to(am_soc_axi_lite_narrow_periph_xbar)
+    return am_soc_axi_lite_narrow_peripherals, am_bootrom, am_clint
+
+def am_connect_quad_axi_lite_narrow_xbar(am, am_quad_axi_lite_narrow_xbar, occamy_cfg):
+    # The first page is decoded in the SoC, followed by the existing H2C pages.
+    mailboxes_start_addr = occamy_cfg["s1_quadrant"]["quad_axi_lite_narrow_base_addr"] + 4096
+    mailboxes = []
+    ranges = []
+    for i in range(len(occamy_cfg["clusters"])):
+        address = mailboxes_start_addr + i * 4096
+        mailboxes.append(am.new_leaf(f"h2c_mailbox_{i}", 4096, address)
+                         .attach_to(am_quad_axi_lite_narrow_xbar))
+        ranges.append((address, address + 4096))
+    return mailboxes, ranges
+
+
+
+def am_connect_soc_narrow_xbar_mem(am, am_soc_narrow_xbar, occamy_cfg):
+    # Connect narrow SPM to Narrow AXI
+    am_spm_narrow = am.new_leaf(
+        "spm_narrow",
+        occamy_cfg["spm_narrow"]["length"],
+        occamy_cfg["spm_narrow"]["address"]).attach_to(am_soc_narrow_xbar)
+
+    ############
+    # AM: IDMA #
+    ############
+    am_sys_idma_cfg = am.new_leaf(
+        "sys_idma_cfg",
+        occamy_cfg["sys_idma_cfg"]["length"],
+        occamy_cfg["sys_idma_cfg"]["address"]).attach_to(am_soc_narrow_xbar)
+
+    am_moe_scheduler = None
+    if occamy_cfg.get("moe_scheduler", {}).get("enable", False):
+        am_moe_scheduler = am.new_leaf(
+            "moe_scheduler",
+            occamy_cfg["moe_scheduler"]["length"],
+            occamy_cfg["moe_scheduler"]["address"]).attach_to(am_soc_narrow_xbar)
+
+    ##################
+    # AM: HeMAiA Mem #
+    ##################
+    # The MMIO of the ctrl is at
+    # (end_addr - 12kB) - end_addr
+    # size 12KB
+    # cfg grant finish
+    am_narrow_hemaia_xdma_ctrl_io = am.new_leaf(
+        "hemaia_xdma_ctrl_io",
+        4096*3,
+        0x100000000 - 4096*3).attach_to(am_soc_narrow_xbar)
+    am_narrow_hemaia_xdma_cfg_io = am.new_leaf(
+        "hemaia_xdma_cfg_mmio",
+        4096,
+        0x100000000 - 4096*5).attach_to(am_soc_narrow_xbar)
+
+    return am_spm_narrow, am_sys_idma_cfg, am_moe_scheduler, am_narrow_hemaia_xdma_ctrl_io, am_narrow_hemaia_xdma_cfg_io
+
+
+def am_connect_soc_wide_xbar_mem(am, am_soc_wide_xbar, occamy_cfg):
+    # Connect wide SPM to Wide AXI
+    am_wide_hemaia_mem = am.new_leaf(
+        "spm_wide",
+        occamy_cfg["spm_wide"]["length"],
+        occamy_cfg["spm_wide"]["address"]).attach_to(am_soc_wide_xbar)
+    am_wide_hemaia_xdma_data_io = am.new_leaf(
+        "hemaia_xdma_data_io",
+        4096,
+        0x100000000 - 4096*4).attach_to(am_soc_wide_xbar)
+    # Connect wide Zero Memory to Wide AXI
+    am_wide_zero_mem = am.new_leaf(
+        "wide_zero_mem",
+        occamy_cfg["wide_zero_mem"]["length"],
+        occamy_cfg["wide_zero_mem"]["address"]).attach_to(am_soc_wide_xbar)
+    return am_wide_hemaia_mem, am_wide_hemaia_xdma_data_io, am_wide_zero_mem
+
+def am_connect_quad_wide_and_narrow_xbar(am, am_quad_wide_xbar, am_quad_narrow_xbar, cluster_generators):
+    # We do not support different cluster tcdm size here
+    cluster_base_addr = cluster_generators[0].cfg["cluster_base_addr"]
+    clusters_base_offset = cluster_generators[0].cfg["cluster_base_offset"]
+    clusters_tcdm_size = cluster_generators[0].cfg["tcdm"]["size"] * 1024
+    clusters_periph_size = cluster_generators[0].cfg["cluster_periph_size"] * 1024
+    clusters_zero_mem_size = cluster_generators[0].cfg["zero_mem_size"] * 1024
+    # print(f"Cluster Base Addr: {hex(cluster_base_addr)}")
+    # print(f"Cluster Base Offset: {hex(clusters_base_offset)}")
+    # print(f"Cluster TCDM Size: {hex(clusters_tcdm_size)}")
+    # print(f"Cluster Periph Size: {hex(clusters_periph_size)}")
+    # print(f"Cluster Zero Mem Size: {hex(clusters_zero_mem_size)}")
+    # assert memory region allocation
+    error_str = "ERROR: cluster peripherals, zero memory and tcdm \
+                do not fit into the allocated memory region!!!"
+    assert (clusters_tcdm_size + clusters_periph_size + clusters_zero_mem_size) <= \
+        clusters_base_offset, error_str
+    nr_clusters = len(cluster_generators)
+    am_clusters = []
+    am_clusters_periph = []
+    am_clusters_leftover_spaces = []
+    am_clusters_xdma_ctrl_spaces = []
+    addrs_clusters = []
+    addrs_clusters_periph = []
+    addrs_clusters_leftover_spaces = []
+    for i in range(nr_clusters):
+        # TCDM is accessible from both wide/narrow xbar
+        cluster_tcdm = am.new_leaf(
+                f"quad_wide_cluster_{i}_tcdm", # name
+                clusters_tcdm_size,         # length
+                cluster_base_addr + i * clusters_base_offset # addr
+            )
+        cluster_tcdm.attach_to(am_quad_narrow_xbar)
+        cluster_tcdm.attach_to(am_quad_wide_xbar)
+        am_clusters.append(cluster_tcdm)
+
+        addrs_clusters.append(
+            (cluster_base_addr + i * clusters_base_offset, cluster_base_addr + i * clusters_base_offset + clusters_tcdm_size)
+        )
+        # Peripherals are only accessible from narrow xbar
+        am_clusters_periph.append(
+            am.new_leaf(
+                f"quad_narrow_cluster_{i}_periph", # name
+                clusters_periph_size,           # length
+                cluster_base_addr + i * clusters_base_offset + clusters_tcdm_size # addr
+            ).attach_to(am_quad_narrow_xbar)
+        )
+        addrs_clusters_periph.append(
+            (cluster_base_addr + i * clusters_base_offset + clusters_tcdm_size,
+             cluster_base_addr + i * clusters_base_offset + clusters_tcdm_size + clusters_periph_size)
+        )
+        # We do not have the cluster zero mem
+        # Remaining space is reserved for XDMA
+        #
+        # The xDMA cross-cluster CONTROL MMIO (cfg/grant/finish) is the top 12 KiB of the
+        # cluster window (xdma_axi_adapter MMIO{Cfg,Grant,Finish}Offset = cluster_end -
+        # {12,8,4} KiB). It carries NARROW control writes. A cross-CHIP control write is
+        # upsized to WIDE to cross the D2D link (hemaia_multichip is on the wide xbar
+        # only); if the top region is also on the wide xbar the wide-arriving control
+        # lands on the cluster's WIDE slave -- which has no cfg demux (that lives on the
+        # narrow slave) -- so it is dropped, the remote writer is never configured, no
+        # grant returns, and the sender's remote write hangs. Keep the control region
+        # NARROW-only so it falls through to SOC_NARROW on the receiver and reaches the
+        # narrow cfg slave. The DATA slot (next 4 KiB down) stays wide.
+        xdma_ctrl_mmio_size = 0x3000  # cfg + grant + finish, 4 KiB each
+        cluster_window_end = cluster_base_addr + (i + 1) * clusters_base_offset
+        left_over_start = cluster_base_addr + i * clusters_base_offset + clusters_tcdm_size + clusters_periph_size + clusters_zero_mem_size
+        cluster_left_over_space = am.new_leaf(
+                f"quad_wide_cluster_{i}_space_after_tcdm", # name
+                (cluster_window_end - xdma_ctrl_mmio_size) - left_over_start, # length (data slot + unused, wide+narrow)
+                left_over_start # addr
+            )
+        cluster_left_over_space.attach_to(am_quad_wide_xbar)
+        cluster_left_over_space.attach_to(am_quad_narrow_xbar)
+        am_clusters_leftover_spaces.append(cluster_left_over_space)
+        addrs_clusters_leftover_spaces.append(
+            (left_over_start, cluster_window_end - xdma_ctrl_mmio_size)
+        )
+        # xDMA cross-cluster CONTROL MMIO (cfg/grant/finish): NARROW-only
+        cluster_xdma_ctrl_space = am.new_leaf(
+                f"quad_narrow_cluster_{i}_xdma_ctrl", # name
+                xdma_ctrl_mmio_size, # length
+                cluster_window_end - xdma_ctrl_mmio_size # addr
+            )
+        cluster_xdma_ctrl_space.attach_to(am_quad_narrow_xbar)
+        am_clusters_xdma_ctrl_spaces.append(cluster_xdma_ctrl_space)
+
+    return am_clusters, am_clusters_periph, am_clusters_leftover_spaces, am_clusters_xdma_ctrl_spaces, addrs_clusters, addrs_clusters_periph, addrs_clusters_leftover_spaces
+
+def get_top_kwargs(occamy_cfg, cluster_generators, soc_axi_lite_narrow_periph_xbar, soc_wide_xbar, soc_narrow_xbar, soc2router_bus, router2soc_bus, util, name):
+    nr_harts = nr_harts_per_chiplet(occamy_cfg, cluster_generators)
+    chip_id_width = occamy_cfg["hemaia_multichip"]["chip_id_width"]
+    for p in range(len(occamy_cfg["peripherals"]["axi_lite_peripherals"])):
+        if occamy_cfg["peripherals"]["axi_lite_peripherals"][p]["name"] == "h2h_mailbox":
+            h2h_mailbox_base_addr = occamy_cfg["peripherals"]["axi_lite_peripherals"][p]["address"]
+
+    top_kwargs = {
+        "name": name,
+        "occamy_cfg": occamy_cfg,
+        "chip_id_width": chip_id_width,
+        "soc_axi_lite_narrow_periph_xbar": soc_axi_lite_narrow_periph_xbar,
+        "soc_wide_xbar": soc_wide_xbar,
+        "soc_narrow_xbar": soc_narrow_xbar,
+        "soc2router_bus": soc2router_bus,
+        "router2soc_bus": router2soc_bus,
+        # Honest hart count: host CVA6 + the snitch cores.
+        "cores": nr_harts,
+        # CLINT / mtip / msip interrupt targets = harts + HW-manager doorbell(s).
+        "nr_ipi_targets": nr_clint_targets(occamy_cfg, cluster_generators),
+        "h2h_mailbox_base_addr": util.to_sv_hex(h2h_mailbox_base_addr),
+    }
+    if cluster_generators:
+        c2h_mailbox = next(peripheral for peripheral in
+                           occamy_cfg["peripherals"]["axi_lite_narrow_peripherals"]
+                           if peripheral["name"] == "c2h_mailbox")
+        top_kwargs["c2h_mailbox_base_addr"] = util.to_sv_hex(c2h_mailbox["address"])
+    return top_kwargs
+
+
+def get_soc_kwargs(occamy_cfg, cluster_generators, soc_narrow_xbar, soc_wide_xbar, soc2router_bus, router2soc_bus, util, name):
+    core_per_cluster_list = [cluster_generator.cfg["nr_cores"]
+                             for cluster_generator in cluster_generators]
+    nr_cores_quadrant = sum(core_per_cluster_list)
+    nr_s1_quadrants = occamy_cfg["nr_s1_quadrant"]
+    nr_harts = nr_harts_per_chiplet(occamy_cfg, cluster_generators)
+    soc_kwargs = {
+        "name": name,
+        "util": util,
+        "occamy_cfg": occamy_cfg,
+        "soc_narrow_xbar": soc_narrow_xbar,
+        "soc_wide_xbar": soc_wide_xbar,
+        "soc2router_bus": soc2router_bus,
+        "router2soc_bus": router2soc_bus,
+        # Honest hart count: host CVA6 + the snitch cores.
+        "cores": nr_harts,
+        # CLINT / mtip / msip interrupt targets = harts + HW-manager doorbell(s).
+        "nr_ipi_targets": nr_clint_targets(occamy_cfg, cluster_generators),
+        # MSIP bit index of the HW-manager DVFS doorbell (first target after the harts).
+        "hw_manager_ipi_idx": nr_harts if occamy_cfg["bingo_scheduler"]["enable_dvfs"] else None,
+        "nr_s1_quadrants": nr_s1_quadrants,
+        "nr_cores_quadrant": nr_cores_quadrant,
+        **get_bingo_kwargs(occamy_cfg, cluster_generators),
+    }
+    return soc_kwargs
+
+
+def get_quad_ctrl_kwargs(occamy_cfg, soc_wide_xbar, soc_narrow_xbar, quad_ctrl_soc_to_quad_xbar, quad_ctrl_quad_to_soc_xbar, quad_ctrl_axi_lite_narrow_mux, cluster_generators, name):
+
+
+    num_clusters = len(occamy_cfg["clusters"])
+    nr_cores_per_cluster = cluster_generators[0].cfg["nr_cores"]
+    chip_id_width = occamy_cfg["hemaia_multichip"]["chip_id_width"]
+    quadrant_ctrl_kwargs = {
+        "name": name,
+        "occamy_cfg": occamy_cfg,
+        "chip_id_width": chip_id_width,
+        "num_clusters": num_clusters,
+        "num_cores_per_cluster": nr_cores_per_cluster,
+        "soc_wide_xbar": soc_wide_xbar,
+        "soc_narrow_xbar": soc_narrow_xbar,
+        "quad_ctrl_soc_to_quad_xbar": quad_ctrl_soc_to_quad_xbar,
+        "quad_ctrl_quad_to_soc_xbar": quad_ctrl_quad_to_soc_xbar,
+        "quad_ctrl_axi_lite_narrow_mux": quad_ctrl_axi_lite_narrow_mux,
+    }
+    return quadrant_ctrl_kwargs
+
+
+def get_quadrant_kwargs(occamy_cfg, cluster_generators, soc_wide_xbar, soc_narrow_xbar, quad_wide_xbar, quad_narrow_xbar, quad_ctrl_quad_to_soc_xbar, name):
+    cluster_cfgs = list()
+    nr_clusters = len(occamy_cfg["clusters"])
+    for i in range(nr_clusters):
+        cluster_cfgs.append(cluster_generators[i].cfg)
+    quadrant_kwargs = {
+        "name": name,
+        "occamy_cfg": occamy_cfg,
+        "cluster_cfgs": cluster_cfgs,
+        "soc_wide_xbar": soc_wide_xbar,
+        "soc_narrow_xbar": soc_narrow_xbar,
+        "quad_wide_xbar": quad_wide_xbar,
+        "quad_narrow_xbar": quad_narrow_xbar,
+        "quad_ctrl_quad_to_soc_xbar": quad_ctrl_quad_to_soc_xbar
+    }
+    return quadrant_kwargs
+
+
+def get_cores_cluster_offset(core_per_cluster):
+    # We need the offset for each cores
+    # e.g we have three clusters with different cores
+    # core_per_cluster = [2, 3, 4]
+    # Now we like to assign the hart_base_id for each clusters
+    # Ideally it would be
+    # hart_base_id_0 = 0 (0,1)->first cluster
+    # hart_base_id_1 = 2 (2,3,4) -> second cluster
+    # hart_base_id_2 = 5 (5,6,7,8) -> third cluster
+    # hence we could first get the running sum of core_per_cluster
+    # until end-1 and add extra 0 in the beginning
+    running_sum = []
+    current_sum = 0
+    for core in core_per_cluster:
+        current_sum += core
+        running_sum.append(current_sum)
+    nr_cores_cluster_offset = [0] + running_sum[:-1]
+    return nr_cores_cluster_offset
+
+
+def get_pkg_kwargs(occamy_cfg, cluster_generators, util, name):
+    pkg_kwargs = {
+        "name": name,
+        "util": util,
+        "addr_width": occamy_cfg["addr_width"],
+        "narrow_user_width": occamy_cfg["narrow_xbar_slv_user_width"],
+        "wide_user_width": occamy_cfg["wide_xbar_slv_user_width"],
+        "nr_clusters_per_quadrant": len(cluster_generators),
+        "hemaia_multichip": occamy_cfg["hemaia_multichip"],
+        "sram_cfg_fields": occamy_cfg["sram_cfg_fields"],
+        "has_scheduler": occamy_cfg["bingo_scheduler"]["enabled"],
+    }
+    if not cluster_generators:
+        return pkg_kwargs
+
+    core_per_cluster_list = [cluster_generator.cfg["nr_cores"]
+                             for cluster_generator in cluster_generators]
+    cluster_cfg = cluster_generators[0].cfg
+    nr_cores_cluster_offset = get_cores_cluster_offset(core_per_cluster_list)
+    nr_cores_quadrant = sum(core_per_cluster_list)
+
+    core_per_cluster = "{" + ",".join(map(str, core_per_cluster_list)) + "}"
+    nr_cores_cluster_offset = "{" + \
+        ",".join(map(str, nr_cores_cluster_offset)) + "}"
+
+    pkg_kwargs.update({
+        "core_per_cluster": core_per_cluster,
+        "nr_cores_cluster_offset": nr_cores_cluster_offset,
+        "nr_cores_quadrant": nr_cores_quadrant,
+        "sram_cfg_fields": cluster_cfg["sram_cfg_fields"],
+        "cluster_base_addr": util.to_sv_hex(cluster_cfg["cluster_base_addr"]),
+        "cluster_base_offset": util.to_sv_hex(cluster_cfg["cluster_base_offset"]),
+        "quad_axi_lite_narrow_base_addr": util.to_sv_hex(occamy_cfg["s1_quadrant"]["quad_axi_lite_narrow_base_addr"]),
+        "quad_axi_lite_narrow_base_offset": util.to_sv_hex(occamy_cfg["s1_quadrant"]["quad_axi_lite_narrow_base_offset"]),
+        "h2c_mailbox_length": util.to_sv_hex(4096),
+        "quad_axi_lite_base_addr": util.to_sv_hex(occamy_cfg["s1_quadrant"]["quad_axi_lite_base_addr"]),
+        "quad_axi_lite_base_offset": util.to_sv_hex(occamy_cfg["s1_quadrant"]["quad_axi_lite_base_offset"])
+    })
+    return pkg_kwargs
+
+
+def get_cva6_kwargs(occamy_cfg, cluster_generators, soc_narrow_xbar, util, name):
+    cva6_kwargs = {
+        "name": name,
+        "occamy_cfg": occamy_cfg,
+        "util": util,
+        "soc_narrow_xbar": soc_narrow_xbar
+    }
+    if cluster_generators:
+        cluster_cfg = cluster_generators[0].cfg
+        cva6_kwargs.update(
+            soc_periph_length=cluster_cfg["cluster_base_addr"],
+            cluster_base_addr=cluster_cfg["cluster_base_addr"],
+            cluster_base_offset=cluster_cfg["cluster_base_offset"] * len(cluster_generators),
+        )
+    else:
+        peripherals = occamy_cfg["peripherals"]
+        mmio_regions = [
+            peripherals["rom"], peripherals["clint"], occamy_cfg["sys_idma_cfg"],
+            *peripherals["axi_lite_peripherals"],
+            *peripherals["axi_lite_narrow_peripherals"],
+        ]
+        cva6_kwargs["soc_periph_length"] = max(
+            region["address"] + region["length"] for region in mmio_regions
+            if "address" in region
+        )
+    return cva6_kwargs
+
+
+def get_compute_chiplet_ids(occamy_cfg):
+    multichip_cfg = occamy_cfg["hemaia_multichip"]
+    if multichip_cfg["single_chip"]:
+        return [multichip_cfg.get("single_chip_id", 0x00)]
+
+    chiplet_ids = []
+    for compute_chip in multichip_cfg["testbench_cfg"]["hemaia_compute_chip"]:
+        x, y = compute_chip["coordinate"]
+        chiplet_ids.append((x << 4) | y)
+    return chiplet_ids
+
+
+def get_cheader_kwargs(occamy_cfg, cluster_generators, name):
+    multichip_cfg = occamy_cfg["hemaia_multichip"]
+    same_memchip_speed = bool(multichip_cfg.get("same_memchip_speed", False))
+    if multichip_cfg['single_chip']:
+        nr_chiplets = 1
+    else:
+        nr_chiplets = len(multichip_cfg['testbench_cfg']['hemaia_compute_chip'])
+    chiplet_ids = get_compute_chiplet_ids(occamy_cfg)
+    if len(chiplet_ids) != nr_chiplets:
+        raise ValueError(
+            f"Expected {nr_chiplets} compute chiplet IDs, got {len(chiplet_ids)}.")
+    nr_clusters = len(occamy_cfg["clusters"]) * nr_chiplets
+
+    nr_clusters_per_chiplet = len(occamy_cfg["clusters"])
+    nr_cores_per_cluster = cluster_generators[0].cfg["nr_cores"] if cluster_generators else 0
+    nr_cores = nr_clusters * nr_cores_per_cluster
+    cluster_offset_list = [cluster_generator.cfg["cluster_base_offset"]
+                           for cluster_generator in cluster_generators]
+    if not all(cluster_offset == cluster_offset_list[0] for cluster_offset in cluster_offset_list):
+        raise ValueError(
+            "Not all cluster base offset in the cluster cfg are equal.")
+    cluster_offset = cluster_offset_list[0] if cluster_generators else 0
+    cluster_addr_width = int(math.log2(cluster_offset)) if cluster_generators else 0
+    cluster_base_addr = cluster_generators[0].cfg["cluster_base_addr"] if cluster_generators else 0
+    cluster_tcdm_size = cluster_generators[0].cfg["tcdm"]["size"] * 1024 if cluster_generators else 0
+    wide_spm_size = occamy_cfg["spm_wide"]["length"]
+    narrow_spm_size = occamy_cfg["spm_narrow"]["length"]
+    # Address space the boot ROM is given on the narrow lite periph xbar, the same
+    # value am_connect_soc_lite_narrow_periph_xbar() attaches its leaf with. Exposed
+    # so the boot ROM linker script can size its region from the hardware instead of
+    # hardcoding it.
+    rom_size = occamy_cfg["peripherals"]["rom"]["length"]
+    # Memchip total size (chip(2,0) external SRAM); zero if cfg has no memchip.
+    mem_chips = multichip_cfg["testbench_cfg"]["hemaia_mem_chip"]
+    mempool_total_size = int(mem_chips[0]["mem_size"]) if mem_chips else 0
+    # CLINT MSIP bit the bingo HW manager writes to ring the host DVFS doorbell: it is
+    # appended right after this chiplet's harts, so its index == the hart count. Exposed
+    # to SW so dvfs.h does not hardcode it (must match hw_manager_ipi_idx / occamy_soc.sv).
+    bingo_kwargs = get_bingo_kwargs(occamy_cfg, cluster_generators)
+    hw_manager_dvfs_msip_bit = (nr_harts_per_chiplet(occamy_cfg, cluster_generators)
+                               if bingo_kwargs["bingo_enable_dvfs"] else 0)
+    cheader_kwargs = {
+        "name": name,
+        "nr_chiplets": nr_chiplets,
+        "chiplet_ids": chiplet_ids,
+        "nr_clusters": nr_clusters,
+        "nr_cores": nr_cores,
+        "nr_clusters_per_chiplet": nr_clusters_per_chiplet,
+        "nr_cores_per_cluster": nr_cores_per_cluster,
+        "hw_manager_dvfs_msip_bit": hw_manager_dvfs_msip_bit,
+        "dep_tag_width": bingo_kwargs["bingo_dep_tag_width"],
+        "clog2_nr_chiplets": clog2(nr_chiplets),
+        "clog2_nr_clusters_per_chiplet": clog2(max(1, nr_clusters_per_chiplet)),
+        "clog2_nr_cores_per_cluster": clog2(max(1, nr_cores_per_cluster)),
+        "wide_spm_size": hex(wide_spm_size),
+        "narrow_spm_size": hex(narrow_spm_size),
+        "external_memory_size": occamy_cfg.get("external_memory", {}).get("length"),
+        "cluster_tcdm_size": hex(cluster_tcdm_size),
+        "cluster_offset": hex(cluster_offset),
+        "cluster_addr_width": cluster_addr_width,
+        "cluster_base_addr": hex(cluster_base_addr),
+        "mempool_total_size": hex(mempool_total_size),
+        "rom_size": hex(rom_size),
+        "same_memchip_speed": 1 if same_memchip_speed else 0,
+        **bingo_kwargs,
+    }
+    return cheader_kwargs
+
+
+def get_bootdata_kwargs(occamy_cfg, cluster_generators, name):
+    # We use the 1st cluster cfg as the template to assign
+    #   tcdm start
+    #   tcdm size
+    #   tcdm offset
+    # We only have 1 quadrant right now so we just sum up the nr_cores within 1 quad
+    core_per_cluster_list = [cluster_generator.cfg["nr_cores"]
+                             for cluster_generator in cluster_generators]
+    nr_cores_quadrant = sum(core_per_cluster_list)
+
+    cluster_cfg = cluster_generators[0].cfg if cluster_generators else {}
+
+    bootdata_kwargs = {
+        "name": name,
+        "boot_addr": occamy_cfg["peripherals"]["rom"]["address"],
+        "core_count": nr_cores_quadrant,
+        "hart_id_base": 1,
+        "addr_width": occamy_cfg["addr_width"],
+        "chip_id_width": occamy_cfg["hemaia_multichip"]["chip_id_width"],
+        "single_chip": occamy_cfg["hemaia_multichip"]["single_chip"],
+        "single_chip_id": occamy_cfg["hemaia_multichip"].get("single_chip_id", 0),
+        "tcdm_start": cluster_cfg.get("cluster_base_addr", 0),
+        "tcdm_size": cluster_cfg["tcdm"]["size"] * 1024 if cluster_generators else 0,
+        "tcdm_offset": cluster_cfg.get("cluster_base_offset", 0),
+        "global_mem_start": occamy_cfg["spm_wide"]["address"],
+        "global_mem_end": occamy_cfg["spm_wide"]["address"] + occamy_cfg["spm_wide"]["length"],
+        "cluster_count": len(occamy_cfg["clusters"]),
+        "s1_quadrant_count": occamy_cfg["nr_s1_quadrant"],
+        "clint_base": occamy_cfg["peripherals"]["clint"]["address"]
+    }
+    return bootdata_kwargs
+
+
+def get_chip_kwargs(soc_wide_xbar, soc_narrow_xbar, soc_axi_lite_narrow_periph_xbar, soc2router_bus, router2soc_bus, occamy_cfg, cluster_generators, util, name):
+    cluster_address_space = (cluster_generators[0].cfg["cluster_base_offset"]
+                             if cluster_generators else occamy_cfg["xdma_cluster_address_space"])
+    chip_kwargs = {
+        "name": name,
+        "util": util,
+        "occamy_cfg": occamy_cfg,
+        "cluster_address_space": cluster_address_space,
+        "soc_wide_xbar": soc_wide_xbar,
+        "soc_narrow_xbar": soc_narrow_xbar,
+        "soc_axi_lite_narrow_periph_xbar": soc_axi_lite_narrow_periph_xbar,
+        "soc2router_bus": soc2router_bus,
+        "router2soc_bus": router2soc_bus,
+        # Consumed ONLY by the CLINT template (clint.{hjson,sv}.tpl read ${cores} to size
+        # NumCores); occamy_chip.sv.tpl does not use it. The CLINT allocates one MSIP+timer
+        # target per interrupt source -- the harts PLUS the HW-manager DVFS doorbell(s) --
+        # so this is the interrupt-target count, not the hart count.
+        "cores": nr_clint_targets(occamy_cfg, cluster_generators)
+    }
+    return chip_kwargs
+
+def get_io_kwargs(occamy_cfg, util, name):
+    io_kwargs = {
+        "name": name,
+        "util": util,
+        "occamy_cfg": occamy_cfg,
+        "multichip_cfg": occamy_cfg["hemaia_multichip"]
+    }
+    return io_kwargs
+
+def get_ctrl_kwargs(occamy_cfg, cluster_generators, name):
+    default_boot_addr = occamy_cfg["peripherals"]["rom"]["address"]
+    backup_boot_addr = occamy_cfg["backup_boot_addr"]
+    addr_width = occamy_cfg["addr_width"]
+    # core_per_cluster_list = [cluster_generator.cfg["nr_cores"]
+    #                          for cluster_generator in cluster_generators]
+    # nr_cores_quadrant = sum(core_per_cluster_list)
+    nr_clusters = len(occamy_cfg["clusters"])
+    bingo_kwargs = get_bingo_kwargs(occamy_cfg, cluster_generators)
+    hex_default_boot_addr = hex(default_boot_addr)
+    hex_backup_boot_addr = hex(backup_boot_addr)
+    # Remove the prefix 0x
+    hex_default_boot_addr = hex_default_boot_addr[2:]
+    hex_backup_boot_addr = hex_backup_boot_addr[2:]
+    ctrl_kwargs = {
+        "name": name,
+        "nr_s1_quadrants": occamy_cfg["nr_s1_quadrant"],
+        "nr_clusters": nr_clusters,
+        # "nr_cores": nr_cores_quadrant,
+        "default_boot_addr": hex_default_boot_addr,
+        "backup_boot_addr": hex_backup_boot_addr,
+        "occamy_cfg": occamy_cfg,
+        "addr_width": addr_width,
+        "bingo_hw_manager_nr_cores_per_chiplet": (bingo_kwargs["bingo_num_clusters"]
+                                                * bingo_kwargs["bingo_num_cores_per_cluster"]),
+        **bingo_kwargs,
+    }
+    return ctrl_kwargs

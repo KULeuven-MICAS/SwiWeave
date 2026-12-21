@@ -1,0 +1,5 @@
+# Auto-generated sources
+/shared/platform/template/clint
+/shared/platform/template/rv_plic
+/shared/platform/template/soc_ctrl
+/shared/platform/template/quad_periph

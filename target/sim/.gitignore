@@ -1,0 +1,7 @@
+/work-vsim/
+/work-vlt/
+/bin/
+/testharness/testharness.sv
+/testharness/dut.sv
+/testharness/util/check_finish_rtl.sv
+/testharness/util/load_binary_rtl.sv

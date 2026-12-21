@@ -1,0 +1,20 @@
+// Copyright 2025 KU Leuven.
+// Solderpad Hardware License, Version 0.51, see LICENSE for details.
+// SPDX-License-Identifier: SHL-0.51
+// Yunhao Deng <yunhao.deng@kuleuven.be>
+// Fanchen Kong <fanchen.kong@kuleuven.be>
+
+// The host CRT writes its exit status in the final 32 bits of shared SRAM.
+// A value of one reports success. Zero means the program has not yet returned.
+task automatic check_finish();
+    logic [31:0] status;
+    forever begin
+        @(posedge mst_clk_i);
+        status = i_dut.i_hemaia_0_0.i_occamy_chip.i_hemaia_mem_system.i_hemaia_mem.gen_banks[${mem_bank - 1}].i_data_mem.i_tc_sram.sram[${mem_size // (8 * mem_bank) - 1}][63:32];
+        if (!$isunknown(status) && status != 0) begin
+            if (status != 1) $fatal(1, "Simulation of chip_0_0 finished with status %0d at %0t", status, $time);
+            $display("All chips finished successfully at %0t", $time);
+            $finish;
+        end
+    end
+endtask

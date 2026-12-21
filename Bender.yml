@@ -1,0 +1,137 @@
+# Copyright 2020 ETH Zurich and University of Bologna.
+# Solderpad Hardware License, Version 0.51, see LICENSE for details.
+# SPDX-License-Identifier: SHL-0.51
+
+package:
+  name: swiweave
+  authors:
+    - Florian Zaruba <zarubaf@iis.ee.ethz.ch>
+    - Fabian Schuiki <fschuiki@iis.ee.ethz.ch>
+    - Gianna Paulin <pauling@iis.ee.ethz.ch>
+    - Paul Scheffler <paulsc@iis.ee.ethz.ch>
+    - Thomas Benz <tbenz@iis.ee.ethz.ch>
+    - Tim Fischer <fischeti@iis.ee.ethz.ch>
+    - Luca Colagrande <colluca@iis.ee.ethz.ch>
+    - Noah Huetter <huettern@ethz.ch>
+    - Samuel Riedel <sriedel@iis.ee.ethz.ch>
+    - Nils Wistoff <nwistoff@iis.ee.ethz.ch>
+    - Luca Bertaccini <lbertaccini@iis.ee.ethz.ch>
+    - Matheus Cavalcante <matheusd@iis.ee.ethz.ch>
+    - Yunhao Deng <yunhao.deng@kuleuven.be>   # HeMAiA current maintainer
+    - Fanchen Kong <fanchen.kong@kuleuven.be> # HeMAiA current maintainer
+    - Xiaoling Yi <xiaoling.yi@kuleuven.be>   # SNAX current maintainer
+
+dependencies:
+  apb:                        { git:  https://github.com/pulp-platform/apb.git,                         version:   0.2.0 }
+  apb_timer:                  { git:  https://github.com/pulp-platform/apb_timer.git,                   rev:     0cbc6cbc26c94b8e3bf27cc058c48ef89ea3d4c3 }
+  apb_uart:                   { git:  https://github.com/pulp-platform/apb_uart.git,                    rev:     b6145341df79137ac584c83e9c081f80a7a40440 }
+  axi:                        { path: hw/vendor/pulp_platform_axi                                                        }
+  axi_tlb:                    { path: hw/vendor/pulp_platform_axi_tlb                                                    }
+  clint:                      { git:  https://github.com/pulp-platform/clint.git,                       rev:     v0.1.0  }
+  common_cells:               { git:  https://github.com/pulp-platform/common_cells.git,                rev:     v1.28.0 }
+  cva6:                       { git:  https://github.com/KULeuven-MICAS/cva6.git,                       rev:     kfc/hemaia-integration}
+  ara:                        { git:  https://github.com/KULeuven-MICAS/ara.git,                        rev:     main    }
+  opentitan_peripherals:      { path: hw/vendor/pulp_platform_opentitan_peripherals                                      }
+  register_interface:         { git:  https://github.com/pulp-platform/register_interface.git,          version: 0.3.8   }
+  idma:                       { git:  https://github.com/KULeuven-MICAS/iDMA,                           rev:     master  }
+  snitch_cluster:             { git:  https://github.com/wenbo-li-ee/snax_cluster.git,                  rev:     e114fb5540b60f6b8ee04b4c9851df883ec97869 }
+  tech_cells_generic:         { git:  https://github.com/KULeuven-MICAS/tech_cells_generic.git,         version: 0.2.16  }
+  cluster_icache:             { git:  https://github.com/KULeuven-MICAS/cluster_icache.git,             rev:     main    }
+  hemaia_clk_rst_controller:  { git:  https://github.com/KULeuven-MICAS/hemaia_clk_rst_controller.git,  rev:     main    }
+  bingo_hw_manager:           { git:  https://github.com/roundeodo/bingo_hw_manager.git,                rev:     cda3a03ebba5de350fb8564dc3fdb8ec635cf394 }
+  hw_scheduler:               { path: hw/scheduler }
+
+workspace:
+  package_links:
+    deps/snitch_cluster: snitch_cluster
+
+export_include_dirs:
+  - hw/spm_interface/include
+
+sources:
+  # spm_interface
+  - files:
+      # Level 1
+      - hw/spm_interface/src/spm_interface.sv
+      - hw/spm_interface/src/spm_rmw_adapter.sv
+      # Level 2
+      - hw/spm_interface/src/spm_1p_adv_mem_wrapper.sv
+      - hw/spm_interface/src/spm_1p_adv.sv
+
+  # Host and cluster mailboxes
+  - files:
+      - hw/hemaia/hemaia_hw_mailbox/hemaia_axi_lite_mailbox_adapter.sv
+      - hw/hemaia/hemaia_hw_mailbox/hemaia_hw_mailbox.sv
+  - target: hemaia_bingo_scheduler
+    files:
+      - hw/hemaia/hemaia_hw_manager/axi_lite_to_csr.sv
+
+  # The generated VersaCore includes FPnew, fp_add and their supporting modules.
+  - target: swiweave_swiglu
+    files:
+      # Level 0
+      - deps/snitch_cluster/target/snitch_cluster/generated/snax_dual_versacore_swiglu_fp16x4/VersaCore.sv
+      - hw/swiglu/fp/fp_mul.sv
+      - hw/swiglu/postprocess.sv
+      - hw/swiglu/dual_versacore.sv
+      - deps/snitch_cluster/target/snitch_cluster/generated/snax_dual_versacore_swiglu_fp16x4/snax_dual_versacore_swiglu_fp16x4_reqrspman_ReqRspManager.sv
+      - deps/snitch_cluster/target/snitch_cluster/generated/snax_dual_versacore_swiglu_fp16x4/snax_dual_versacore_swiglu_fp16x4_Streamer.sv
+      # Level 1
+      - deps/snitch_cluster/target/snitch_cluster/generated/snax_dual_versacore_swiglu_fp16x4/snax_dual_versacore_swiglu_fp16x4_csrman_wrapper.sv
+      - deps/snitch_cluster/target/snitch_cluster/generated/snax_dual_versacore_swiglu_fp16x4/snax_dual_versacore_swiglu_fp16x4_streamer_wrapper.sv
+      # Level 2
+      - deps/snitch_cluster/target/snitch_cluster/generated/snax_dual_versacore_swiglu_fp16x4/snax_dual_versacore_swiglu_fp16x4_wrapper.sv
+
+  # auto-generated soc
+  - target: occamy
+    files:
+      # soc_ctrl
+      - target/rtl/src/soc_ctrl/occamy_soc_reg_pkg.sv
+      - target/rtl/src/soc_ctrl/occamy_soc_reg_top.sv
+      - target/rtl/src/soc_ctrl/occamy_soc_ctrl.sv
+
+      # rv_plic
+      - target/rtl/src/rv_plic/rv_plic_reg_pkg.sv
+      - target/rtl/src/rv_plic/rv_plic_reg_top.sv
+      - target/rtl/src/rv_plic/rv_plic.sv
+
+      # clint
+      - target/rtl/src/clint/clint_reg_pkg.sv
+      - target/rtl/src/clint/clint_reg_top.sv
+      - target/rtl/src/clint/clint.sv
+
+      # occamy
+      - target/rtl/src/occamy_pkg.sv
+
+  - target: all(occamy, hemaia_bingo_regs)
+    files:
+      - target/rtl/src/quad_periph/occamy_quad_periph_reg_pkg.sv
+      - target/rtl/src/quad_periph/occamy_quad_periph_reg_top.sv
+      - target/rtl/src/quad_periph/occamy_quad_periph.sv
+
+  - target: all(occamy, hemaia_clusters)
+    files:
+      - target/rtl/src/occamy_quad_ctrl.sv
+      - target/rtl/src/occamy_quad.sv
+
+  - target: occamy
+    files:
+      - target/rtl/src/occamy_soc.sv
+      - target/rtl/src/occamy_top.sv
+      - target/rtl/src/occamy_cva6.sv
+
+  # Single-chip simulation ROM and memory subsystem
+  - target: hemaia
+    files:
+      - target/rtl/bootrom/bootrom_sim/bootrom.sv
+      - hw/hemaia/hemaia_mem_system/hemaia_xdma.sv
+      - hw/hemaia/hemaia_mem_system/hemaia_xdma_wrapper.sv
+      - hw/hemaia/hemaia_mem_system/hemaia_mem_system.sv
+      - target/rtl/src/occamy_chip.sv
+      - target/rtl/src/hemaia.sv
+
+  - target: simulation_hemaia
+    files:
+      - target/sim/testharness/uartdpi/uartdpi.sv
+      - target/sim/testharness/dut.sv
+      - target/sim/testharness/testharness.sv

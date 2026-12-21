@@ -1,0 +1,392 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "$id": "http://pulp-platform.org/occamy/occamy.schema.json",
+    "title": "Occamy System Schema",
+    "description": "Description of an Occamy-based system.",
+    "type": "object",
+    "properties": {
+        "clusters": {
+            "type": "array",
+            "description": "Cluster configuration names in quadrant order. An empty or omitted list disables the quadrant.",
+            "items": {
+                "type": "string",
+                "minLength": 1
+            },
+            "default": []
+        },
+        "bingo_scheduler": {
+            "type": "object",
+            "description": "Chiplet-level Bingo scheduler and its logical descriptor geometry.",
+            "properties": {
+                "enabled": {
+                    "type": "boolean",
+                    "description": "Enable the scheduler. Defaults to whether physical clusters are present."
+                },
+                "num_clusters": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Logical cluster slots in the descriptor ABI. Defaults to the physical count or the two-cluster tapeout ABI."
+                },
+                "num_cores_per_cluster": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Logical cores per slot, including the CVA6 slot in cluster 0. Defaults to the physical count plus one or the two-cluster tapeout ABI."
+                },
+                "dep_tag_width": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Dependency tag width in the descriptor ABI. Defaults to the existing quadrant configuration or four bits."
+                },
+                "enable_dvfs": {
+                    "type": "boolean",
+                    "description": "Enable the scheduler's dedicated host MSIP doorbell. Defaults to the scheduler enable."
+                }
+            },
+            "additionalProperties": false
+        },
+        "xdma_cluster_address_space": {
+            "type": "integer",
+            "description": "Cluster address stride for system XDMA targeting a remote cluster when there are no local clusters.",
+            "minimum": 1,
+            "default": 4194304
+        },
+        "sram_cfg_fields": {
+            "type": "object",
+            "description": "SoC SRAM configuration field widths when there are no local clusters.",
+            "minProperties": 1,
+            "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+            "additionalProperties": { "type": "integer", "minimum": 1 },
+            "default": { "ema": 3, "emaw": 2, "emas": 1 }
+        },
+        "quadrant_pre_xbar": {
+            "$ref": "http://pulp-platform.org/occamy/axi_xbar.schema.json"
+        },
+        "pre_xbar_slv_id_width_no_rocache": {
+            "type": "integer",
+            "description": "ID width of quadrant pre-crossbar slave ports assuming no read-only cache.",
+            "default": 3
+        },
+        "wide_xbar": {
+            "$ref": "http://pulp-platform.org/occamy/axi_xbar.schema.json"
+        },
+        "quadrant_inter_xbar": {
+            "$ref": "http://pulp-platform.org/occamy/axi_xbar.schema.json"
+        },
+        "narrow_xbar": {
+            "$ref": "http://pulp-platform.org/occamy/axi_xbar.schema.json"
+        },
+        "narrow_xbar_slv_id_width": {
+            "type": "integer",
+            "description": "ID width of narrow soc crossbar slave ports.",
+            "default": 4
+        },
+        "narrow_xbar_slv_user_width": {
+            "type": "integer",
+            "description": "User width of narrow soc crossbar slave ports.",
+            "default": 3
+        },
+        "wide_xbar_slv_id_width": {
+            "type": "integer",
+            "description": "ID width of wide soc crossbar slave ports.",
+            "default": 4
+        },
+        "wide_xbar_slv_user_width": {
+            "type": "integer",
+            "description": "User width of wide soc crossbar slave ports.",
+            "default": 1
+        },
+        "nr_s1_quadrant": {
+            "title": "Number of S1 Quadrants",
+            "type": "integer",
+            "default": 1
+        },
+        "cuts": {
+            "title": "Number of cuts on the AXI bus",
+            "type": "object",
+            "properties": {
+                "narrow_to_quad": {
+                    "type": "integer",
+                    "description": "narrow xbar -> quad",
+                    "default": 3
+                },
+                "quad_to_narrow": {
+                    "type": "integer",
+                    "description": "quad -> narrow xbar",
+                    "default": 3
+                },
+                "narrow_to_cva6": {
+                    "type": "integer",
+                    "description": "narrow -> cva6",
+                    "default": 1
+                },
+                "narrow_conv_to_spm_narrow_pre": {
+                    "type": "integer",
+                    "description": "narrow -> SPM pre atomic adapter",
+                    "default": 1
+                },
+                "narrow_conv_to_spm_narrow": {
+                    "type": "integer",
+                    "description": "narrow -> SPM post atomic adapter",
+                    "default": 1
+                },
+                "narrow_and_wide": {
+                    "type": "integer",
+                    "description": "narrow xbar -> wide xbar & wide xbar -> narrow xbar",
+                    "default": 0
+                },
+                "wide_to_hemaia_mem": {
+                    "type": "integer",
+                    "description": "wide xbar -> hemaia mem system",
+                    "default": 1
+                },
+                "narrow_to_hemaia_mem": {
+                    "type": "integer",
+                    "description": "narrow xbar -> hemaia mem system",
+                    "default": 1
+                },
+                "hemaia_mem_to_wide": {
+                    "type": "integer",
+                    "description": "hemaia mem system -> wide xbar",
+                    "default": 1
+                },
+                "hemaia_mem_to_narrow": {
+                    "type": "integer",
+                    "description": "hemaia mem system -> narrow xbar",
+                    "default": 1
+                },
+                "wide_conv_to_spm_wide": {
+                    "type": "integer",
+                    "description": "wide xbar -> wide spm",
+                    "default": 1
+                },
+                "wide_to_wide_zero_mem": {
+                    "type": "integer",
+                    "description": "wide xbar -> wide zero memory",
+                    "default": 0
+                },
+                "atomic_adapter_narrow": {
+                    "type": "integer",
+                    "description": "narrow spm atomic adapter internal cuts",
+                    "default": 1
+                },
+                "atomic_adapter_narrow_wide": {
+                    "type": "integer",
+                    "description": "narrow_to_wide atomic adapter internal cuts",
+                    "default": 1
+                },
+                "periph_axi_lite_narrow": {
+                    "type": "integer",
+                    "description": "soc narrow -> periph regbus",
+                    "default": 3
+                },
+                "periph_axi_lite": {
+                    "type": "integer",
+                    "description": "soc narrow -> periph axilite",
+                    "default": 3
+                },
+                "periph_axi_lite_narrow_clint_cfg": {
+                    "type": "integer",
+                    "description": "axi lite narrow cuts before regbus translation for clint_cfg",
+                    "default": 1
+                },
+                "periph_axi_lite_narrow_soc_ctrl_cfg": {
+                    "type": "integer",
+                    "description": "axi lite narrow cuts before regbus translation for soc_ctrl_cfg",
+                    "default": 1
+                },
+                "periph_axi_lite_narrow_chip_ctrl_cfg": {
+                    "type": "integer",
+                    "description": "axi lite narrow cuts before regbus translation for chip_ctrl_cfg",
+                    "default": 1
+                },
+                "periph_axi_lite_narrow_uart_cfg": {
+                    "type": "integer",
+                    "description": "axi lite narrow cuts before regbus translation for uart_cfg",
+                    "default": 2
+                },
+                "periph_axi_lite_narrow_bootrom_cfg": {
+                    "type": "integer",
+                    "description": "axi lite narrow cuts before regbus translation for bootrom_cfg",
+                    "default": 3
+                },
+                "periph_axi_lite_narrow_plic_cfg": {
+                    "type": "integer",
+                    "description": "axi lite narrow cuts before regbus translation for plic_cfg",
+                    "default": 1
+                },
+                "periph_axi_lite_narrow_spim_cfg": {
+                    "type": "integer",
+                    "description": "axi lite narrow cuts before regbus translation for spim_cfg",
+                    "default": 32
+                },
+                "periph_axi_lite_narrow_gpio_cfg": {
+                    "type": "integer",
+                    "description": "axi lite narrow cuts before regbus translation for gpio_cfg",
+                    "default": 2
+                },
+                "periph_axi_lite_narrow_i2c_cfg": {
+                    "type": "integer",
+                    "description": "axi lite narrow cuts before regbus translation for i2c_cfg",
+                    "default": 2
+                },
+                "periph_axi_lite_narrow_timer_cfg": {
+                    "type": "integer",
+                    "description": "axi lite narrow cuts before regbus translation for timer_cfg",
+                    "default": 1
+                }
+            }
+        },
+        "txns": {
+            "title": "Number of outstanding transactions on the AXI bus",
+            "type": "object",
+            "properties": {
+                "narrow_and_wide": {
+                    "type": "integer",
+                    "description": "narrow xbar -> wide xbar & wide xbar -> narrow xbar",
+                    "default": 4
+                }
+            }
+        },
+        "s1_quadrant": {
+            "title": "S1 Quadrant Properties",
+            "type": "object",
+            "properties": {
+                "nr_clusters": {
+                    "type": "integer",
+                    "default": 4,
+                    "description": "Number of clusters in an S1 quadrant."
+                },
+                "noc_cfg": {
+                    "type": "object",
+                    "description": "Mesh NoC configuration.",
+                    "properties": {
+                        "en_floonoc": {
+                            "type": "boolean",
+                            "description": "Enable the FlooNoC",
+                            "default": false
+                        },
+                        "routing_algo": {
+                            "type": "string",
+                            "description": "The Routing Algorithm",
+                            "enum": ["XY", "SRC", "ID"],
+                            "default": "XY"
+                        },
+                        "noc_name": {
+                            "type": "string",
+                            "description": "The Generated NoC RTL TOP Name"
+                        },
+                        "noc_array": {
+                            "type": "array",
+                            "description": "The noc array dimension, first is x_num, second is y_num",
+                            "items": {
+                                "type": "integer"
+                            },
+                            "minItems": 2,
+                            "maxItems": 2
+                        }
+                    }
+                },
+                "wide_xbar": {
+                    "$ref": "http://pulp-platform.org/occamy/axi_xbar.schema.json"
+                },
+                "wide_xbar_slv_id_width": {
+                    "type": "integer",
+                    "description": "ID width of wide quadrant crossbar slave ports.",
+                    "default": 3
+                },
+                "wide_xbar_slv_user_width": {
+                    "type": "integer",
+                    "description": "User width of wide quadrant crossbar slave ports.",
+                    "default": 1
+                },
+                "narrow_xbar": {
+                    "$ref": "http://pulp-platform.org/occamy/axi_xbar.schema.json"
+                },
+                "narrow_xbar_slv_id_width": {
+                    "type": "integer",
+                    "description": "ID width of narrow quadrant crossbar slave ports.",
+                    "default": 4
+                },
+                "narrow_xbar_slv_user_width": {
+                    "type": "integer",
+                    "description": "User width of narrow quadrant crossbar slave ports.",
+                    "default": 2
+                },
+                "quad_axi_lite_narrow_base_addr": {
+                    "type": "integer",
+                    "description": "Base address of the quadrant configuration region. defaults to 0x0b000000",
+                    "default": 184549376
+                },
+                "quad_axi_lite_narrow_base_offset": {
+                    "type": "integer",
+                    "description": "Allocated size and offset of each quadrant configuration. defaults to 0x10000",
+                    "default": 65536
+                },
+                "quad_axi_lite_base_addr": {
+                    "type": "integer",
+                    "description": "Base address of the quadrant axi lite region. defaults to 0x0a000000",
+                    "default": 167772160
+                },
+                "quad_axi_lite_base_offset": {
+                    "type": "integer",
+                    "description": "Allocated size and offset of each quadrant axi lite configuration. defaults to 0x10000",
+                    "default": 65536
+                },
+                "dep_tag_width": {
+                    "type": "integer",
+                    "description": "Width of the bingo HW manager per-edge dependency tag (DepTagWidth). Bounds the number of concurrently live producers a dependency cell can distinguish; exported to SW as BINGO_DEP_TAG_WIDTH so the task-descriptor packing matches the RTL.",
+                    "minimum": 1,
+                    "default": 4
+                }
+
+            }
+        },
+        "moe_scheduler": {
+            "type": "object",
+            "description": "Optional MMIO MoE scheduler; disabled unless explicitly enabled.",
+            "additionalProperties": false,
+            "properties": {
+                "enable": {"type": "boolean", "default": false},
+                "address": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4294963200,
+                    "multipleOf": 4096
+                },
+                "length": {"type": "integer", "const": 4096}
+            },
+            "if": {
+                "required": ["enable"],
+                "properties": {"enable": {"const": true}}
+            },
+            "then": {"required": ["address", "length"]}
+        },
+        "spm_narrow": {
+            "$ref": "http://pulp-platform.org/occamy/address_range.schema.json"
+        },
+        "spm_wide": {
+            "$ref": "http://pulp-platform.org/occamy/address_range.schema.json"
+        },
+        "wide_zero_mem": {
+            "$ref": "http://pulp-platform.org/occamy/address_range.schema.json"
+        },
+        "external_memory": {
+            "description": "Chip-local address range exported as a 512-bit AXI4 master when present.",
+            "$ref": "http://pulp-platform.org/occamy/address_range.schema.json"
+        },
+        "peripherals": {
+            "$ref": "http://pulp-platform.org/occamy/peripherals.schema.json"
+        },
+        "backup_boot_addr":{
+            "type": "integer",
+            "description": "Backup Boot Address",
+            "default": 2147483648
+        },
+
+        "use_vendor_pll": {
+            "type": "boolean",
+            "description": "Whether to use the vendor PLL or bypass it and use the input clock directly",
+            "default": false
+        }
+    }
+}

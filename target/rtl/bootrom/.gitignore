@@ -1,0 +1,7 @@
+/bootrom_sim/bootrom.o
+/bootrom_sim/bootrom.d
+/bootrom_sim/bootrom.bin
+/bootrom_sim/bootrom.dump
+/bootrom_sim/bootrom.elf
+/bootrom_sim/bootrom.sv
+/shared/bootrom.ld

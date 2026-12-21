@@ -1,0 +1,16 @@
+/deps/
+/.bender/
+/Bender.lock
+/build/
+/tmp/
+.vscode/
+.venv/
+__pycache__/
+*.tmp
+*.log
+*.wlf
+modelsim.ini
+*stacktrace*
+transcript
+gmon.out
+target/rtl/bootrom/shared/bootrom.ld
