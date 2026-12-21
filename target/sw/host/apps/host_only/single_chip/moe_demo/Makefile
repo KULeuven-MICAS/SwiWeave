@@ -11,28 +11,36 @@ HOST := $(SW)/host/runtime
 SHARED := $(SW)/shared/runtime
 PLATFORM := $(SW)/shared/platform/generated
 APP := build/moe_demo
+ELF := $(APP).elf
 CROSS := $(CVA6_GCC_ROOT)riscv64-unknown-elf-
 
-# The CVA6 startup code enables RVV. This test runs entirely on the host.
+# CVA6 runs the router and dispatches the scheduler's tasks to the clusters.
 CFLAGS := -march=rv64gcv -mabi=lp64d -mcmodel=medany -std=gnu99 -O2 \
-          -ffreestanding -fno-common -fno-tree-vectorize -ffunction-sections \
+          -ffreestanding -fno-common -fno-tree-vectorize -ffunction-sections -Ibuild \
           -fdata-sections -Wextra -Werror -I$(HOST) -I$(SHARED) -I$(PLATFORM) \
           $(USER_FLAGS)
 LDFLAGS := -nostdlib -T$(HOST)/host.ld -Wl,--gc-sections -Wl,--no-warn-rwx-segments
 SOURCES := src/main.c $(HOST)/start.S $(SHARED)/uart.c
-HEADERS := $(HOST)/host.h $(wildcard $(SHARED)/*.h $(PLATFORM)/*.h)
+HEADERS := build/moe_data.h src/device.h device/swiglu.h $(HOST)/host.h \
+           $(wildcard $(SHARED)/*.h $(PLATFORM)/*.h)
 
-all: $(APP).elf $(APP).bin $(APP).dump
+all: $(ELF) $(APP).bin $(APP).dump
 
-$(APP).elf: $(SOURCES) $(HEADERS) $(HOST)/host.ld Makefile
+include device.mk
+
+build/moe_data.h: src/generate.py
 	mkdir -p $(@D)
-	$(CROSS)gcc $(CFLAGS) $(SOURCES) $(LDFLAGS) -lgcc -o $@
+	python3 $< > $@
 
-$(APP).bin: $(APP).elf
+$(ELF): $(SOURCES) $(HEADERS) $(HOST)/host.ld Makefile
+	mkdir -p $(@D)
+	$(CROSS)gcc $(CFLAGS) $(SOURCES) $(OBJS) $(LDFLAGS) -lgcc -o $@
+
+$(APP).bin: $(ELF)
 	$(CROSS)objcopy -O binary $< $@
 
-$(APP).dump: $(APP).elf
+$(APP).dump: $(ELF)
 	$(CROSS)objdump -D $< > $@
 
-clean:
-	rm -f $(APP).elf $(APP).bin $(APP).dump
+clean: clean-device
+	rm -f $(APP).elf $(APP).bin $(APP).dump build/moe_data.h
