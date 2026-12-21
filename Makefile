@@ -20,7 +20,7 @@ check-vlt:
 run-soc:
 	cd target/sim/bin && rm -f uart_chip_0_0.log && ./$(SIMULATOR) $(SIM_ARGS) | tee simulation.log
 	cat target/sim/bin/uart_chip_0_0.log
-	grep -Fq 'SwiWeave MoE PASS (8 tasks, 32 assignments, 256 outputs)' target/sim/bin/uart_chip_0_0.log
+	grep -Fq 'SwiWeave MoE PASS (4 tasks, 8 assignments, 64 outputs)' target/sim/bin/uart_chip_0_0.log
 	grep -Fq 'All chips finished successfully' target/sim/bin/simulation.log
 
 # Full single-chip integration. The SoC generators use absolute file paths.

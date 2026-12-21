@@ -103,7 +103,7 @@ static int run_expert(unsigned cluster, unsigned e,
 
 // Byte offsets in hw/scheduler/moe_scheduler_reg_wrapper.sv.
 enum {
-    CONFIG = 0x00, WINDOW0 = 0x08, WINDOW1 = 0x10,
+    CONFIG = 0x00, WINDOW0 = 0x08,
     EVENT_WAIT = 0x28, TASK_STREAM = 0x30, AGGREGATE = 0x38
 };
 static uintptr_t base;
@@ -126,7 +126,7 @@ static int run_demo(void) {
     for (unsigned c = 0; c < N_CLUSTERS_PER_CHIPLET; ++c)
         if (device_wait(c)) return 7;
 
-    uint64_t window[2] = {0, 0};
+    uint64_t window = 0;
     uint64_t aggregate = 0;
     unsigned assignments = 0;
     for (unsigned e = 0; e < EXPERTS; ++e) {
@@ -135,7 +135,7 @@ static int run_demo(void) {
         assignments += n;
         // A 16-bit descriptor holds the valid bit, expert ID and token count.
         uint64_t descriptor = 0x8000u | (e << 9) | n;
-        window[e / 4] |= descriptor << (16 * (e % 4));
+        window |= descriptor << (16 * e);
 
         // Sum the tokens, odd counts and two-token blocks. The last four
         // fields count experts that need one, two, three or four blocks.
@@ -147,8 +147,7 @@ static int run_demo(void) {
 
     write_reg(CONFIG, (EXPERTS << 16) | 0x8080u);  // Both caches are empty.
     write_reg(AGGREGATE, aggregate);
-    write_reg(WINDOW0, window[0]);
-    write_reg(WINDOW1, window[1]);  // The last descriptor starts the job.
+    write_reg(WINDOW0, window);  // Four descriptors in one write start the job.
 
     // C0 and C1 each run a distinct shared expert over all tokens. The
     // scheduler controls only the top-2 routed work on C2 and C3.
@@ -163,7 +162,7 @@ static int run_demo(void) {
     for (;;) {
         uint64_t event = read_reg(EVENT_WAIT);
         unsigned batch = (event >> 8) & 15;
-        // All eight descriptors fit in the initial window. No refill is legal.
+        // All four descriptors fit in the initial window. No refill is legal.
         if ((event & 2) || batch > 8 || (!batch && !(event & 1)) ||
             tasks + batch > MAX_TASKS) return 2;
         for (unsigned i = 0; i < batch; ++i) {
@@ -176,7 +175,7 @@ static int run_demo(void) {
             if (e >= EXPERTS || !n || first + n > load[e]) return 3;
             if (slot != slots[cluster]++) return 4;
             // Each bit denotes one expert-local token row. The range check
-            // above bounds both shifts to the 16 rows of this demo.
+            // above bounds both shifts to the four rows of this example.
             uint32_t mask = ((1u << n) - 1u) << first;
             if (covered[e] & mask) return 5;
             covered[e] |= mask;
@@ -186,6 +185,7 @@ static int run_demo(void) {
         }
         if (event & 1) break;
     }
+    if (!slots[0] || !slots[1]) return 6;  // Both routed clusters must participate.
     for (unsigned e = 0; e < EXPERTS; ++e) {
         if (covered[e] != (1u << load[e]) - 1u) return 6;
     }

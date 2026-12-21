@@ -73,10 +73,12 @@ bin/occamy_chip.vsim: $(VSIM_SCRIPT) | bin
 .PHONY: bin/occamy_chip.vlt
 bin/occamy_chip.vlt: $(SIM_INPUTS) $(HARNESS_FILES) | work-vlt bin
 	$(BENDER) script verilator $(VLT_BENDER) > work-vlt/files
-	$(VLT) --cc --exe --build --top-module testharness --Mdir work-vlt \
-		-f work-vlt/files $(VLT_FLAGS) -j $(VLT_JOBS) \
+	$(VLT) --cc --exe --top-module testharness --Mdir work-vlt \
+		-f work-vlt/files $(VLT_FLAGS) \
 		$(CURDIR)/testharness/testharness.cc $(UART_DIR)/uartdpi.c \
 		-LDFLAGS "-lutil" -o "$(abspath $@)"
+	# Release Verilator's elaboration memory before starting parallel C++ jobs.
+	$(MAKE) -C work-vlt -f Vtestharness.mk -j $(VLT_JOBS)
 
 clean: clean-apps clean-testharness clean-vsim clean-vlt
 	rm -rf bin

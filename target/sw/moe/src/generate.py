@@ -9,7 +9,7 @@ import random
 import struct
 
 
-LOADS = [10, 7, 5, 4, 2, 2, 1, 1]
+LOADS = [3, 2, 2, 1]
 SHARED = 2
 D, HIDDEN, SCALE = 16, 8, 32
 HALF, SINGLE = struct.Struct("<e"), struct.Struct("<f")

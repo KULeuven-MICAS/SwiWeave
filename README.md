@@ -92,13 +92,15 @@ through an FP16 intermediate stored in TCDM.
 
 ### MoE example
 
-The [example](target/sw/moe) runs 16 tokens through two shared experts
-on C0 and C1 and eight top-2 routed experts on C2 and C3. The host
+The [example](target/sw/moe) runs one layer with four tokens, a model width of 16
+and a hidden width of eight. Each token visits two shared experts
+on C0 and C1 and two of four routed experts on C2 and C3. Routed loads
+are `[3, 2, 2, 1]`. The six experts each process one tile. The host
 stages tiles in TCDM with loads and stores. The [kernel](target/sw/moe/device/swiglu.c)
 uses the `4×8×8` shape for both modes and waits for each tile to finish.
 The host combines the shared and weighted routed outputs and checks
-all 256 values against a [generated reference](target/sw/moe/src/generate.py)
-with an absolute tolerance of `1e-4`. The 32 assignments in the UART
+all 64 values against a [generated reference](target/sw/moe/src/generate.py)
+with an absolute tolerance of `1e-4`. The eight assignments in the UART
 message count routed rows only.
 
 ## Run the full SoC simulation
@@ -133,7 +135,7 @@ A passing run requires both of these messages in the current run's logs.
 
 | Log under `target/sim/bin/` | Required message |
 | --- | --- |
-| `uart_chip_0_0.log` | `SwiWeave MoE PASS (8 tasks, 32 assignments, 256 outputs)` |
+| `uart_chip_0_0.log` | `SwiWeave MoE PASS (4 tasks, 8 assignments, 64 outputs)` |
 | `simulation.log` | `All chips finished successfully` |
 
 The first message comes from the CVA6 after the output comparison. The
