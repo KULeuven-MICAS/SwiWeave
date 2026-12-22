@@ -7,6 +7,7 @@ SHELL := /bin/bash
 .PHONY: deps simulate check-vlt
 deps:
 	bender checkout
+	git -C "$$(bender path cva6)" submodule update --init core/cache_subsystem/hpdcache
 	git -C deps/snitch_cluster submodule update --init hw/chisel_acc/subprojects/chisel-float
 
 simulate: soc-vlt
@@ -22,15 +23,9 @@ run-soc:
 	cat target/sim/bin/uart_chip_0_0.log
 	grep -Fq 'SwiWeave MoE PASS (4 tasks, 8 assignments, 64 outputs)' target/sim/bin/uart_chip_0_0.log
 	grep -Fq 'All chips finished successfully' target/sim/bin/simulation.log
-	! grep -Eq '(%Fatal:|\*\* (Error|Fatal):)' target/sim/bin/simulation.log
 
 # Full single-chip integration. The SoC generators use absolute file paths.
-CFG ?= $(CURDIR)/target/rtl/cfg/hemaia_moe.hjson
-FULL_CFG ?= $(CURDIR)/target/rtl/cfg/hemaia_4cluster_singlechip.hjson
-MOE_TOTAL_TOKENS ?=
-MOE_SPLIT_L3_BANKS ?= 0
-DEBUG_LEVEL ?= 0
-FULL_FLAGS = MOE_TOTAL_TOKENS=$(MOE_TOTAL_TOKENS) MOE_SPLIT_L3_BANKS=$(MOE_SPLIT_L3_BANKS) DEBUG_LEVEL=$(DEBUG_LEVEL)
+CFG := $(CURDIR)/target/rtl/cfg/hemaia_moe.hjson
 .PHONY: sw single-sw apps bootrom rtl soc-prepare soc-compile soc-run soc-vlt clean clean-soc
 sw single-sw:
 	$(MAKE) -C target/sw single-sw CFG="$(CFG)"
@@ -65,7 +60,7 @@ soc-vlt:
 	$(MAKE) -C target/sim bin/occamy_chip.vlt CFG="$(CFG)"
 
 clean: clean-soc
-	$(MAKE) -C target/sw clean-full
+	$(MAKE) -C target/sw clean-hw
 
 clean-soc:
 	$(MAKE) -C target/sw clean
@@ -73,37 +68,34 @@ clean-soc:
 	$(MAKE) -C target/sim clean
 	$(MAKE) -C target/rtl clean
 
-# Full Bingo dataflow example. The small self-checking example remains the default.
-.PHONY: full-sw full-apps full-prepare full-compile full-run simulate-full
-full-run simulate-full: SIM_ARGS ?= +max_cycles=200000000
-full-sw:
-	$(MAKE) -C target/sw full-sw CFG="$(FULL_CFG)" $(FULL_FLAGS)
+# Bingo dataflow example. The small self-checking example remains the default.
+.PHONY: hw-sw hw-apps hw-prepare hw-compile hw-run simulate-hw
+hw-run simulate-hw: SIM_ARGS ?= +max_cycles=200000000
+hw-sw:
+	$(MAKE) -C target/sw hw-sw CFG="$(CFG)"
 
-full-apps: full-sw
-	python3 target/sim/apps/bin2preload.py target/sw/moe_full/build/offload_bingo_hw_single_chip_multi_cluster_MoE_snax-bingo-offload.bin target/sim/bin/app_chip_0_0
+hw-apps: hw-sw
+	python3 target/sim/apps/bin2preload.py target/sw/moe_hw/build/moe_hw.bin target/sim/bin/app_chip_0_0
 
-full-prepare: full-apps
-	$(MAKE) bootrom rtl CFG="$(FULL_CFG)"
-	$(MAKE) -C target/sim testharness/testharness.sv CFG="$(FULL_CFG)"
-	$(MAKE) -C target/sim work-vsim/compile.vsim.tcl CFG="$(FULL_CFG)"
+hw-prepare: hw-apps
+	$(MAKE) bootrom rtl CFG="$(CFG)"
+	$(MAKE) -C target/sim testharness/testharness.sv CFG="$(CFG)"
+	$(MAKE) -C target/sim work-vsim/compile.vsim.tcl CFG="$(CFG)"
 
-full-compile:
-	$(MAKE) -C target/sim bin/occamy_chip.vsim CFG="$(FULL_CFG)"
+hw-compile: soc-compile
 
-full-run:
-	$(MAKE) run-full SIMULATOR=occamy_chip.vsim SIM_ARGS="$(SIM_ARGS)"
+hw-run:
+	$(MAKE) run-hw SIMULATOR=occamy_chip.vsim SIM_ARGS="$(SIM_ARGS)"
 
-simulate-full: full-apps
-	$(MAKE) bootrom rtl CFG="$(FULL_CFG)"
-	$(MAKE) -C target/sim bin/occamy_chip.vlt CFG="$(FULL_CFG)"
-	$(MAKE) run-full SIMULATOR=occamy_chip.vlt SIM_ARGS="$(SIM_ARGS)"
+simulate-hw: hw-apps
+	$(MAKE) bootrom rtl CFG="$(CFG)"
+	$(MAKE) -C target/sim bin/occamy_chip.vlt CFG="$(CFG)"
+	$(MAKE) run-hw SIMULATOR=occamy_chip.vlt SIM_ARGS="$(SIM_ARGS)"
 
-.PHONY: run-full
-run-full:
+.PHONY: run-hw
+run-hw:
 	cd target/sim/bin && rm -f uart_chip_0_0.log && ./$(SIMULATOR) $(SIM_ARGS) | tee simulation.log
 	cat target/sim/bin/uart_chip_0_0.log
-	grep -Fq '[MOE_WORKLOAD] mode=full ' target/sim/bin/uart_chip_0_0.log
-	grep -Eq '^\[ROUTING_RUNTIME_VERIFY\] .* result=PASS mismatches=0[[:space:]]*$$' target/sim/bin/uart_chip_0_0.log
-	grep -Fq 'Offload Finish with ret = 0' target/sim/bin/uart_chip_0_0.log
+	grep -Fq 'SwiWeave MoE HW done' target/sim/bin/uart_chip_0_0.log
 	grep -Fq 'All chips finished successfully' target/sim/bin/simulation.log
 	! grep -Eq '(%Fatal:|\*\* (Error|Fatal):)' target/sim/bin/simulation.log

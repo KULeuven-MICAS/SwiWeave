@@ -9,6 +9,8 @@ IS_CLEAN_GOAL := $(filter clean clean-%,$(MAKECMDGOALS))
 
 ifeq ($(IS_CLEAN_GOAL),)
 include $(SNITCH_ROOT)/sw/math/Makefile
+.PHONY: headers
+headers: $(ALLTYPES_H)
 else
 
 .PHONY: clean

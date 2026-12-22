@@ -104,18 +104,3 @@
 
 #define DEP_SET_TAG_WIDTH          DEP_TAG_WIDTH
 #define DEP_SET_TAG_SHIFT          NEXT_SHIFT(DEP_SET_CODE_SHIFT, DEP_SET_CODE_WIDTH)
-
-// Per-Kernel Scratchpad: defined in heterogeneous_runtime.h (shared between host/device)
-// bingo_kernel_scratchpad_t, BINGO_KERNEL_SCRATCHPAD_SIZE, BINGO_SP_PROFILE
-
-// Mcycle
-static inline uint64_t bingo_mcycle() {
-    register uint64_t r;
-    asm volatile("csrr %0, mcycle" : "=r"(r));
-    return r;
-}
-// Sleep for a number of cycles
-static inline void bingo_csleep(uint32_t cycles) {
-    uint32_t start = bingo_mcycle();
-    while ((bingo_mcycle() - start) < cycles) {}
-}

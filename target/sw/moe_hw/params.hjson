@@ -1,0 +1,23 @@
+# Copyright 2025 KU Leuven.
+# Licensed under the Apache License, Version 2.0, see LICENSE for details.
+# SPDX-License-Identifier: Apache-2.0
+
+# The 64 logical experts share four weight buffers.
+{
+    array_shape: 0
+    total_tokens: 32
+    hidden_size: 2048
+    intermediate_size: 1024
+    weight_chunk_cols: 128
+    s1_block_count: 8
+    s3_block_count: 4
+    s1_weight_chunk_cols: 128
+    s3_weight_chunk_cols: 256
+    num_indiv_experts: 64
+    num_indiv_weight_backings: 4
+    top_k: 2
+    num_shared_experts: 2
+    addNonZeroC: 0
+    addZeroC: 1
+    accumPrevC: 0
+}

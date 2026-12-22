@@ -10,14 +10,12 @@ int main(){
     // Each chiplet will do this
     if (snrt_cluster_idx() == 0){
         if(snrt_is_dm_core()){
-            // printf("[Cluster %d] DM core is writing the kernel tab to the soc ctrl\n", snrt_cluster_idx());
             uintptr_t kernel_tab_ready_addr = soc_ctrl_kernel_tab_scratch_addr(0);
             uintptr_t kernel_tab_start_addr = soc_ctrl_kernel_tab_scratch_addr(1);
             uintptr_t kernel_tab_end_addr = soc_ctrl_kernel_tab_scratch_addr(2);
             writew((uint32_t)(uintptr_t)&__snax_symtab_start, kernel_tab_start_addr);
             writew((uint32_t)(uintptr_t)&__snax_symtab_end, kernel_tab_end_addr);
             writew(1, kernel_tab_ready_addr);
-            SANX_OFFLOAD_BINGO_HW_DEBUG_PRINT_SAFE("[Cluster %d] DM core has written the kernel tab to the soc ctrl \r\n", snrt_cluster_idx());
         }
     }
     snrt_global_barrier();

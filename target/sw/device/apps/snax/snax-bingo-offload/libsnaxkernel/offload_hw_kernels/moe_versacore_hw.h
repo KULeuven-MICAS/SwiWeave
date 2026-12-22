@@ -1,17 +1,6 @@
 // Low-level VersaCore and streamer CSR operations.
 #pragma once
 
-static inline void moe_set_minimal_streamer_cfg_with_silu(
-    uint32_t A_addr, uint32_t B_addr, uint32_t C_addr,
-    uint32_t D_addr, uint32_t silu)
-{
-    set_minimal_streamer_cfg(A_addr, B_addr, C_addr, D_addr);
-#ifdef READER_WRITER_EXTENSION_1_CSR_BASE
-    csrw_ss(READER_WRITER_EXTENSION_1_CSR_BASE, (silu << 1));
-#else
-    (void)silu;
-#endif
-}
 __attribute__((always_inline)) static inline void
 moe_set_dual_versacore_streamer_csr(
     uint32_t A_addr,  int32_t *Aslstride,  int32_t *Atlbound,  int32_t *Atlstride,

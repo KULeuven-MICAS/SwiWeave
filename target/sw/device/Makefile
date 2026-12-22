@@ -4,90 +4,55 @@
 #
 # Fanchen Kong <fanchen.kong@kuleuven.be>
 
-# Add user applications to APPS variable automatically. This is located in the apps directory with depth of 2.
 
-# Those apps are standalone apps
-# Will be gradually moved to the kernels
-APPDIR = apps/snax/snax-bingo-offload
+.DELETE_ON_ERROR:
+include toolchain.mk
+APP := apps/snax/snax-bingo-offload
+BUILD := ../moe_hw/build
+SW_DIR := $(abspath ..)
+RUNTIME_DIR := runtime
+SNRT_DIR := $(SNITCH_ROOT)/sw/snRuntime
+INCDIRS := $(APP)/libsnaxkernel
+INCDIRS += $(RUNTIME_DIR)/src
+INCDIRS += $(RUNTIME_DIR)/api
+INCDIRS += $(RUNTIME_DIR)/generated
+INCDIRS += $(SNRT_DIR)/api
+INCDIRS += $(SNRT_DIR)/src
+INCDIRS += $(SNRT_DIR)/vendor/riscv-opcodes
+INCDIRS += $(SW_DIR)/shared/platform/generated
+INCDIRS += $(SW_DIR)/shared/runtime
+INCDIRS += $(SNITCH_ROOT)/sw/blas
+INCDIRS += $(SNRT_DIR)/../math/arch/riscv64/
+INCDIRS += $(SNRT_DIR)/../math/arch/generic
+INCDIRS += $(SNRT_DIR)/../math/src/include
+INCDIRS += $(SNRT_DIR)/../math/src/internal
+INCDIRS += $(SNRT_DIR)/../math/include/bits
+INCDIRS += $(SNRT_DIR)/../math/include
+INCDIRS += $(SW_DIR)/shared/vendor/bingo_alloc/bingo_alloc
+INCDIRS += $(RUNTIME_DIR)/snax/xdma
+INCDIRS += $(wildcard $(SNITCH_ROOT)/target/snitch_cluster/sw/snax/*/include)
+INCDIRS += $(SW_DIR)/host/runtime/libbingo/include
+RISCV_CFLAGS += -DOFFLOAD_BINGO_HW
+RISCV_LDFLAGS += -Lruntime/build -lsnRuntime
+NM := $(CVA6_GCC_ROOT)riscv64-unknown-elf-nm
 
-# If DEVICE_APPS is specified, filter APPDIR to only include those apps.
-# This is useful for single-sw builds to avoid building everything.
-ifdef DEVICE_APPS
-    # Filter APPDIR entries that end with any of the names in DEVICE_APPS
-    SELECTED_APPS = $(foreach target,$(DEVICE_APPS),$(filter %/$(target),$(APPDIR)))
-    # If filtering returned something, use it; otherwise fallback to nothing or specific error
-    # To be safe, if DEVICE_APPS is 'None' or empty, we build nothing in APPDIR
-    ifeq ($(DEVICE_APPS), None)
-        SELECTED_APPS =
-    else ifeq ($(DEVICE_APPS),)
-        SELECTED_APPS =
-    else
-        # If no match found but it wasn't None/empty, maybe it's a full path or we just use what was given
-        ifeq ($(SELECTED_APPS),)
-            SELECTED_APPS = $(foreach app,$(DEVICE_APPS),apps/snax/$(app))
-        endif
-    endif
-else
-    SELECTED_APPS = $(APPDIR)
-endif
+.PHONY: all libs
+all: libs
+	$(MAKE) $(BUILD)/device.bin
 
-TARGET ?= all
+libs:
+	$(MAKE) -C math headers
+	$(MAKE) -C runtime all
 
-RTDIR    = math
-RTDIR   += runtime
+$(BUILD)/device.ld: $(BUILD)/host.elf apps/base.template.ld Makefile
+	@addr=$$($(NM) $< | awk '$$3 == "snitch_main" { print $$1 }'); \
+	test -n "$$addr" && sed "s/@ORIGIN@/0x$$addr/" apps/base.template.ld > $@
 
-ALL_HOST_LIST   = host_app_list.tmp
-ALL_ORIGIN_LIST = host_app_origin.tmp
-ALL_DEV_LIST    = dev_app_list.tmp
-ALL_TMPS       = $(ALL_HOST_LIST) $(ALL_ORIGIN_LIST) $(ALL_DEV_LIST)
+$(BUILD)/device.elf: $(APP)/src/snax-bingo-offload.c $(BUILD)/device.ld runtime/build/libsnRuntime.a
+	$(RISCV_CC) $(RISCV_CFLAGS) -MMD -MP -MF $(BUILD)/device.d -MT $@ \
+		$(RISCV_LDFLAGS) -T$(BUILD)/device.ld $< -o $@
 
-aggregate-tmps: $(ALL_TMPS)
+$(BUILD)/device.bin: $(BUILD)/device.elf
+	$(RISCV_OBJCOPY) -O binary $< $@
 
-# Concatenate the per-app registration files into one list, but only replace the
-# aggregate when the concatenation actually differs. apps/common.mk hangs every
-# origin_<host>.ld off host_app_origin.tmp, so a gratuitous mtime bump here relinks
-# and re-dumps every device ELF. Build into a .new temp (NOT .tmp -- that suffix is
-# globbed back into $^ below) and mv only on a real change.
-define concat_if_changed
-	@> $@.new
-	@$(foreach f,$(filter-out FORCE,$^),cat $(f) >> $@.new;)
-	@if cmp -s $@.new $@; then rm -f $@.new; else mv -f $@.new $@; fi
-endef
-
-.PHONY: FORCE
-FORCE:
-
-# FORCE, because DELETING a prerequisite does not make a target out of date.
-#
-# A host app whose link fails is DE-registered: host/apps/common.mk removes its three
-# host_app_*.<APP>.tmp shards. Without FORCE the aggregate -- still newer than every
-# surviving shard -- would never be rebuilt and would keep naming the dead app, so the
-# device build would emit binaries for a host ELF that does not exist, at an origin that
-# belongs to some other app. (Likewise when a workload is dropped from an APPS list.)
-#
-# It costs nothing: concat_if_changed already cmp's and only mv's on a real change, so when
-# nothing changed the mtime -- and the whole device-ELF relink chain hanging off it -- is
-# left alone.
-$(ALL_HOST_LIST): $(wildcard host_app_list.*.tmp) FORCE
-	$(concat_if_changed)
-
-$(ALL_ORIGIN_LIST): $(wildcard host_app_origin.*.tmp) FORCE
-	$(concat_if_changed)
-
-$(ALL_DEV_LIST): $(wildcard dev_app_list.*.tmp) FORCE
-	$(concat_if_changed)
-
-.PHONY: all $(RTDIR) $(APPDIR) aggregate-tmps
-
-all: $(SELECTED_APPS)
-
-$(RTDIR):
-	$(MAKE) -C $@ $(TARGET)
-
-define APP_template
-.PHONY: $(1)
-$(1): $(RTDIR) $(ALL_TMPS)
-	$$(MAKE) -C $(1) $$(TARGET)
-endef
-
-$(foreach app,$(APPDIR),$(eval $(call APP_template,$(app))))
+-include $(BUILD)/device.d

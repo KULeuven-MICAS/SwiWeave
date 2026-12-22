@@ -9,7 +9,6 @@
 #include "chip_id.h"
 
 #include "occamy_base_addr.h"
-#include "heterogeneous_runtime.h"
 #define UART_RBR UART_BASE_ADDR + 0
 #define UART_THR UART_BASE_ADDR + 0
 #define UART_INTERRUPT_ENABLE UART_BASE_ADDR + 4
@@ -51,14 +50,6 @@ inline static uint8_t read_reg_u8(uintptr_t addr) {
     return *(volatile uint8_t *)addr;
 }
 
-inline static int is_data_ready(uintptr_t address_prefix) {
-    return read_reg_u8(address_prefix | UART_LINE_STATUS) & 0x01;
-}
-
-inline static int is_data_overrun(uintptr_t address_prefix) {
-    return read_reg_u8(address_prefix | UART_LINE_STATUS) & 0x02;
-}
-
 inline static int is_transmit_empty(uintptr_t address_prefix) {
     return read_reg_u8(address_prefix | UART_LINE_STATUS) & 0x20;
 }
@@ -93,13 +84,4 @@ inline static void print_char(uintptr_t address_prefix, char a) {
     write_reg_u8(address_prefix | UART_THR, a);
 }
 
-inline static uint8_t scan_char(uintptr_t address_prefix) {
-    while (is_data_ready(address_prefix) == 0) {
-    };
-
-    return read_reg_u8(address_prefix | UART_RBR);
-}
-
 int printf(const char *fmt, ...);
-int scanf(const char *fmt, ...);
-int printf_safe(const char *fmt, ...);

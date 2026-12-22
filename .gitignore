@@ -14,9 +14,5 @@ transcript
 gmon.out
 target/rtl/bootrom/shared/bootrom.ld
 
-# Full MoE build outputs
-/target/sw/.full_snax_sw.stamp
-**/.cluster_cfg.stamp
-/target/sw/device/host_app_*.tmp
-/target/sw/device/dev_app_list*.tmp
-**/build/
+/target/sw/.moe_hw_snax_sw.stamp
+/target/sw/**/build/

@@ -28,7 +28,6 @@ typedef struct __attribute__((aligned(8))){
 // The struct is aligned to 4 bytes (natural alignment for uint32_t arrays).
 //
 // return_value + num_return_values are FUNCTIONAL (always written by kernels).
-// Timing fields are PROFILING (gated by BINGO_SCRATCHPAD_PROFILING).
 
 #define BINGO_KERNEL_SCRATCHPAD_SIZE  64
 #define BINGO_KERNEL_SCRATCHPAD_WORDS 16
@@ -36,19 +35,9 @@ typedef struct __attribute__((aligned(8))){
 typedef struct __attribute__((packed, aligned(4))) {
     uint32_t return_value;      // [0]  Result OR pointer to output data (32-bit)
     uint32_t num_return_values; // [1]  Element count at return_value ptr (0 = scalar)
-    uint32_t start_time;        // [2]  mcycle at kernel start
-    uint32_t end_time;          // [3]  mcycle at kernel end
-    uint32_t arg_parse_time;    // [4]  Cycles for arg parsing
-    uint32_t cfg_time;          // [5]  Cycles for accelerator config
-    uint32_t kernel_run_time;   // [6]  Cycles for actual computation
-    uint32_t reserved[9];       // [7-15] Future use
+    uint32_t reserved[14];
 } bingo_kernel_scratchpad_t;
 
-#ifdef BINGO_SCRATCHPAD_PROFILING
-#define BINGO_SP_PROFILE(sp, field, val) ((sp)->field = (val))
-#else
-#define BINGO_SP_PROFILE(sp, field, val) ((void)0)
-#endif
 
 // Extract scratchpad from kernel args struct (architecture-aware).
 // scratchpad_ptr is always the LAST field in the args struct.
@@ -240,4 +229,18 @@ static inline volatile uint32_t* get_shared_lock() {
     uint32_t comm_buffer_ptr = readw(soc_ctrl_scratch_addr(1));
     return &(((comm_buffer_t *)comm_buffer_ptr)->lock);
 #endif
+}
+
+// Serialize messages from the host and cluster harts on their shared UART.
+#include <stdarg.h>
+int vprintf(const char *fmt, va_list ap);
+
+static inline int printf_safe(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    mutex_tas_acquire(get_shared_lock());
+    int ret = vprintf(fmt, ap);
+    mutex_release(get_shared_lock());
+    va_end(ap);
+    return ret;
 }

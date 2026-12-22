@@ -4,11 +4,8 @@
 // materializes complete device call records in per-cluster L3 slots. This
 // header has no SW schedule ABI or fallback path.
 
-#ifndef MOE_ENABLE_HW_SCHEDULER
-#error "host_moe_hw_path.h is only valid in a pure-HW scheduler build"
-#endif
-
 #include "host_moe_s2pf_mode.h"
+#include "host_moe_slot_layout.h"
 
 typedef struct {
     uint32_t slot_count[2];
@@ -122,37 +119,17 @@ __host_moe_lower_task_word_to_slot(
 
     uint32_t s4pf_valid = s4pf_op != MOE_SCHED_S4PF_DESC_OP_NONE;
 
-#if MOE_MCYCLE_DETAIL
-    __moe_host_timing_start(MOE_HOST_TIMING_LOWER_SLOT);
-#endif
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_LOWER_SLOT_SELECT_START);
     dst_arg = (__snax_bingo_kernel_moe_dynamic_expert_args_t *)(
         state->stage_base[ci] +
         (uintptr_t)local_slot * (uintptr_t)BINGO_MOE_DYNAMIC_ARG_SLOT_BYTES);
     state->slot_count[ci] = local_slot + 1u;
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_LOWER_SLOT_SELECT_END);
-#if MOE_MCYCLE_DETAIL
-    __moe_host_timing_end(MOE_HOST_TIMING_LOWER_SLOT);
-#endif
 
-#if MOE_MCYCLE_DETAIL
-    __moe_host_timing_start(MOE_HOST_TIMING_LOWER_ARG);
-#endif
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_LOWER_ARG_PROGRAM_START);
     dst_arg->ctrl_expert_word = MOE_PACK_U32_PAIR(arg_ctrl, expert_id);
     dst_arg->token_range_word = MOE_PACK_U32_PAIR(token_ref_start, ntok_u);
     dst_arg->m_exec_word = MOE_PACK_U32_PAIR(m_s2_exec, m_s4_exec);
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_LOWER_ARG_PROGRAM_END);
-#if MOE_MCYCLE_DETAIL
-    __moe_host_timing_end(MOE_HOST_TIMING_LOWER_ARG);
-#endif
 
-#if MOE_MCYCLE_DETAIL
-    __moe_host_timing_start(MOE_HOST_TIMING_LOWER_PRE);
-#endif
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_PRELOWER_START);
-    uint32_t l1_d_addr = (local_slot & 1u) != 0u ?
-        state->l1_a_addr[ci] : state->l1_d_addr[ci];
+    uint32_t l1_d_addr = __host_moe_slot_d_base(
+        state->l1_a_addr[ci], state->l1_d_addr[ci], local_slot, shape_s1, shape_s3);
     uint32_t s1_shape_m = 8u >> shape_s1;
     uint32_t s3_shape_m = 8u >> shape_s3;
     uint32_t s1_n = MOE_HW_S1_N_BASE >> (shape_s1 + 2u);
@@ -189,15 +166,7 @@ __host_moe_lower_task_word_to_slot(
     dst_arg->s4_call.m_n_word = MOE_PACK_U32_PAIR(
         m_s4_exec, (MOE_HW_S3_BLOCKS * MOE_HW_S3_N_BASE) >> 4u);
     dst_arg->s4_call.shape_reserved_word = MOE_PACK_U32_PAIR(2u, 0u);
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_PRELOWER_END);
-#if MOE_MCYCLE_DETAIL
-    __moe_host_timing_end(MOE_HOST_TIMING_LOWER_PRE);
-#endif
 
-#if MOE_MCYCLE_DETAIL
-    __moe_host_timing_start(MOE_HOST_TIMING_LOWER_DMA);
-#endif
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_LOWER_DMA_PATCH_START);
     uint32_t dma_slot_vd = 0u;
     uint32_t dma_slot_eids = 0u;
     if (skip_s1 == 0u) {
@@ -216,9 +185,6 @@ __host_moe_lower_task_word_to_slot(
             ((uint32_t)1u | (dma_s3_for_slot << 1u)) << (slot * 3u);
         dma_slot_eids |= (weight_eid & 0x3fu) << (slot * 6u);
     }
-#if MOE_MCYCLE_DETAIL
-    __moe_host_timing_start(MOE_HOST_TIMING_LOWER_S4PF);
-#endif
     if (s4pf_op == MOE_SCHED_S4PF_DESC_OP_SINGLE ||
         s4pf_op == MOE_SCHED_S4PF_DESC_OP_BOTH) {
         uint32_t s4pf_dma = (s4pf_op == MOE_SCHED_S4PF_DESC_OP_BOTH) ?
@@ -231,27 +197,9 @@ __host_moe_lower_task_word_to_slot(
             ((uint32_t)MOE_TASK_DMA_SLOT_S4_PREFETCH * 6u);
     }
     dst_arg->dma_slot_word = MOE_PACK_U32_PAIR(dma_slot_vd, dma_slot_eids);
-#if MOE_MCYCLE_DETAIL
-    __moe_host_timing_end(MOE_HOST_TIMING_LOWER_S4PF);
-#endif
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_LOWER_DMA_PATCH_END);
-#if MOE_MCYCLE_DETAIL
-    __moe_host_timing_end(MOE_HOST_TIMING_LOWER_DMA);
-#endif
 
     state->final_cam[ci] = (s4pf_valid != 0u) ?
         (int32_t)s4pf_target_eid : (int32_t)expert_id;
-#if defined(MOE_INDIV_BRINGUP) && MOE_INDIV_BRINGUP
-    printf_safe(
-        "[INDIV_PLAN] C%u slot=%u eid=%u start=%u ntok=%u "
-        "shape_s1=%u shape_s3=%u skip=%u%u%u%u s2pf=%u "
-        "s4pf_op=%u/e%u word=0x%08x_%08x\r\n",
-        ci + 2u, local_slot, expert_id, token_ref_start, ntok_u,
-        shape_s1, shape_s3, skip_s1, skip_s2, skip_s3, skip_s4,
-        has_s2pf,
-        s4pf_op, s4pf_target_eid, (uint32_t)(task_word >> 32u),
-        (uint32_t)task_word);
-#endif
 }
 
 static inline __attribute__((always_inline)) uint32_t
@@ -282,10 +230,6 @@ static inline void __host_moe_run_scheduler_and_lower(
     uint32_t rem_count = 0u;
     uintptr_t sched_base = moe_sched_base();
 
-#if defined(MOE_ENABLE_HW_SCHEDULER) && MOE_MCYCLE_DETAIL
-    __moe_host_timing_start(MOE_HOST_TIMING_HW_SORT);
-#endif
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_SORT_START);
     for (uint32_t e = 0u; e < n_experts; e++) {
         uint32_t cur_ntokens = expert_token_counts[e];
         if (cur_ntokens == 0u) {
@@ -307,15 +251,7 @@ static inline void __host_moe_run_scheduler_and_lower(
             small_block_hist[blocks - 1u]++;
         }
     }
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_SORT_END);
-#if defined(MOE_ENABLE_HW_SCHEDULER) && MOE_MCYCLE_DETAIL
-    __moe_host_timing_end(MOE_HOST_TIMING_HW_SORT);
-#endif
 
-#if defined(MOE_ENABLE_HW_SCHEDULER) && MOE_MCYCLE_DETAIL
-    __moe_host_timing_start(MOE_HOST_TIMING_HW_INIT);
-#endif
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_INIT_WRITE_START);
 
     uint32_t hot_count = (rem_count < 9u) ? rem_count : 9u;
     uint32_t bottom_count = rem_count - hot_count;
@@ -372,49 +308,25 @@ static inline void __host_moe_run_scheduler_and_lower(
     moe_sched_fence();
     next_top_pos = hot_count;
     next_bottom_pos = rem_count - bottom_count;
-#if defined(MOE_ENABLE_HW_SCHEDULER) && MOE_MCYCLE_DETAIL
-    __moe_host_timing_end(MOE_HOST_TIMING_HW_INIT);
-#endif
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_INIT_WRITE_END);
 
     while (1) {
         uint64_t event;
 
-#if defined(MOE_ENABLE_HW_SCHEDULER) && MOE_MCYCLE_DETAIL
-        __moe_host_timing_start(MOE_HOST_TIMING_HW_WAIT);
-#endif
-        BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_WAIT_START);
         event = readd(sched_base + (uintptr_t)MOE_SCHED_EVENT_WAIT);
         moe_sched_fence();
-        BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_WAIT_END);
-#if defined(MOE_ENABLE_HW_SCHEDULER) && MOE_MCYCLE_DETAIL
-        __moe_host_timing_end(MOE_HOST_TIMING_HW_WAIT);
-#endif
 
         uint32_t batch_done;
         uint32_t refill_req;
         uint32_t refill_top_count;
         uint32_t refill_bottom_count;
         uint32_t task_count;
-#if defined(MOE_ENABLE_HW_SCHEDULER) && MOE_MCYCLE_DETAIL
-        __moe_host_timing_start(MOE_HOST_TIMING_HW_STATUS);
-#endif
-        BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_STATUS_DECODE_START);
         batch_done = moe_sched_event_batch_done(event);
         refill_req = moe_sched_event_refill_requested(event);
         refill_top_count = moe_sched_event_refill_top_count(event);
         refill_bottom_count = moe_sched_event_refill_bottom_count(event);
         task_count = moe_sched_event_task_count(event);
-        BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_STATUS_DECODE_END);
-#if defined(MOE_ENABLE_HW_SCHEDULER) && MOE_MCYCLE_DETAIL
-        __moe_host_timing_end(MOE_HOST_TIMING_HW_STATUS);
-#endif
 
         if (refill_req != 0u) {
-#if defined(MOE_ENABLE_HW_SCHEDULER) && MOE_MCYCLE_DETAIL
-            __moe_host_timing_start(MOE_HOST_TIMING_HW_CONTROL);
-#endif
-            BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_CONTROL_WRITE_START);
             uint32_t refill_count = refill_top_count + refill_bottom_count;
             for (uint32_t slot = 0u; slot < refill_top_count; slot++) {
                 refill_descriptors[slot] = rem_head[next_top_pos++];
@@ -431,33 +343,13 @@ static inline void __host_moe_run_scheduler_and_lower(
                        sched_base + (uintptr_t)MOE_SCHED_REFILL_QUAD);
             }
             moe_sched_fence();
-            BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_CONTROL_WRITE_END);
-#if defined(MOE_ENABLE_HW_SCHEDULER) && MOE_MCYCLE_DETAIL
-            __moe_host_timing_end(MOE_HOST_TIMING_HW_CONTROL);
-#endif
         }
 
         if (task_count != 0u) {
             for (uint32_t task = 0u; task < task_count; task++) {
-#if defined(MOE_ENABLE_HW_SCHEDULER) && MOE_MCYCLE_DETAIL
-                __moe_host_timing_start(MOE_HOST_TIMING_HW_DRAIN);
-#endif
-                BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_DRAIN_TASKS_START);
                 uint64_t task_word = readd(
                     sched_base + (uintptr_t)MOE_SCHED_TASK_STREAM);
-                BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_DRAIN_TASKS_END);
-#if defined(MOE_ENABLE_HW_SCHEDULER) && MOE_MCYCLE_DETAIL
-                __moe_host_timing_end(MOE_HOST_TIMING_HW_DRAIN);
-#endif
-#if MOE_MCYCLE_DETAIL
-                __moe_host_timing_start(MOE_HOST_TIMING_HW_LOWER);
-#endif
-                BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_LOWER_START);
                 __host_moe_lower_task_word_to_slot(task_word, state);
-                BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_LOWER_END);
-#if MOE_MCYCLE_DETAIL
-                __moe_host_timing_end(MOE_HOST_TIMING_HW_LOWER);
-#endif
             }
         }
 
@@ -469,13 +361,8 @@ static inline void __host_moe_run_scheduler_and_lower(
 
 static inline uint64_t __host_bingo_kernel_moe_prepare_request(void *arg)
 {
-    __moe_host_timing_start(MOE_HOST_TIMING_PREPARE);
-    BINGO_TRACE_MARKER(BINGO_TRACE_KERNEL_ARG_PARSE_START);
     const __host_bingo_kernel_moe_prepare_request_args_t *cfg =
         (const __host_bingo_kernel_moe_prepare_request_args_t *)arg;
-    BINGO_TRACE_MARKER(BINGO_TRACE_KERNEL_ARG_PARSE_END);
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_PREPARE_START);
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_PREPARE_INIT_START);
 
     const uint32_t *expert_token_counts =
         (const uint32_t *)(uintptr_t)cfg->expert_token_counts_addr;
@@ -495,51 +382,27 @@ static inline uint64_t __host_bingo_kernel_moe_prepare_request(void *arg)
         .l1_d_addr = {(uint32_t)cfg->c2_l1_d, (uint32_t)cfg->c3_l1_d},
         .final_cam = {c2_resident, c3_resident},
     };
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_PREPARE_INIT_END);
 
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_SCHED_START);
-    __moe_host_timing_start(MOE_HOST_TIMING_HW_SCHED);
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_SCHED_START);
     __host_moe_run_scheduler_and_lower(
         expert_token_counts,
         n_experts,
         (int16_t)c2_resident,
         (int16_t)c3_resident,
         &lower_state);
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_SCHED_END);
-    __moe_host_timing_end(MOE_HOST_TIMING_HW_SCHED);
 
-#if MOE_MCYCLE_DETAIL
-    __moe_host_timing_start(MOE_HOST_TIMING_LOWER_FINAL);
-#endif
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_LOWER_START);
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_LOWER_FINAL_STATE_START);
     uint32_t c2_slots = lower_state.slot_count[0];
     uint32_t c3_slots = lower_state.slot_count[1];
     cam_state[0] = lower_state.final_cam[0];
     cam_state[1] = lower_state.final_cam[1];
     runtime_state[2] = c2_slots;
     runtime_state[3] = c3_slots;
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_LOWER_FINAL_STATE_END);
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_HW_LOWER_END);
-#if MOE_MCYCLE_DETAIL
-    __moe_host_timing_end(MOE_HOST_TIMING_LOWER_FINAL);
-#endif
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_SCHED_END);
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_PREPARE_END);
-    __moe_host_timing_end(MOE_HOST_TIMING_PREPARE);
     return BINGO_RET_SUCC;
 }
 
 static inline uint64_t __host_bingo_kernel_moe_execute(void *arg)
 {
-    __moe_host_timing_start(MOE_HOST_TIMING_EXECUTE);
-    BINGO_TRACE_MARKER(BINGO_TRACE_KERNEL_ARG_PARSE_START);
     const __host_bingo_kernel_moe_execute_args_t *cfg =
         (const __host_bingo_kernel_moe_execute_args_t *)arg;
-    BINGO_TRACE_MARKER(BINGO_TRACE_KERNEL_ARG_PARSE_END);
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_EXECUTE_START);
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_EXEC_INIT_START);
 
     volatile uint32_t *runtime_state =
         (volatile uint32_t *)(uintptr_t)cfg->runtime_state_addr;
@@ -551,7 +414,6 @@ static inline uint64_t __host_bingo_kernel_moe_execute(void *arg)
     uint64_t active_slot_word = MOE_PACK_U32_PAIR(c2_slots, c3_slots);
     ((uint64_t *)c2_stage_header)[1] = active_slot_word;
     ((uint64_t *)c3_stage_header)[1] = active_slot_word;
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_EXEC_INIT_END);
 
     uint64_t c2_runtime_bytes = 64u +
         (uint64_t)c2_slots * (uint64_t)slot_bytes;
@@ -559,7 +421,6 @@ static inline uint64_t __host_bingo_kernel_moe_execute(void *arg)
         (uint64_t)c3_slots * (uint64_t)slot_bytes;
     uint32_t chip_id = get_current_chip_id();
 
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_EXEC_FLUSH1_START);
     asm volatile("fence rw, rw" ::: "memory");
     (void)sys_dma_memcpy(
         chip_id, cfg->c2_active_state_l1_addr,
@@ -587,8 +448,5 @@ static inline uint64_t __host_bingo_kernel_moe_execute(void *arg)
         asm volatile("nop");
     }
     asm volatile("fence rw, rw" ::: "memory");
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_EXEC_FLUSH1_END);
-    BINGO_TRACE_MARKER(BINGO_TRACE_HOST_MOE_EXECUTE_END);
-    __moe_host_timing_end(MOE_HOST_TIMING_EXECUTE);
     return BINGO_RET_SUCC;
 }

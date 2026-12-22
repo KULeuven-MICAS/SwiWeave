@@ -15,8 +15,6 @@ SECTIONS
   /* The program code and data goes into WIDE_SPM */
   .appl :
   {
-    /* __stack_pointer$  = . + 0x70000; */
-    /* __global_pointer$ = . + 0x7f0; */
     __return_pointer$ = ORIGIN(WIDE_SPM) + LENGTH(WIDE_SPM) - 4;
     *(.text.startup)
     *(.text .text.*)
@@ -44,25 +42,9 @@ SECTIONS
 
   ASSERT(__bss_end <= __return_pointer$, "Host program overlaps the simulation status word")
 
-  .wide_spm :
-  {
-    __wide_spm_start = ORIGIN(WIDE_SPM);
-    __wide_spm_end = ORIGIN(WIDE_SPM) + LENGTH(WIDE_SPM);
-  } > WIDE_SPM
-
-  .narrow_spm :
-  {
-    __narrow_spm_start = ORIGIN(NARROW_SPM);
-    __narrow_spm_end = ORIGIN(NARROW_SPM) + LENGTH(NARROW_SPM);
-  } > WIDE_SPM
-
-  . = ALIGN(8);
-  __host_end = .;
-
+  __wide_spm_end = ORIGIN(WIDE_SPM) + LENGTH(WIDE_SPM);
   .devicebin : { *(.devicebin) } > WIDE_SPM
-  .l3_heap : {
-    __l3_heap_start = .;
-  } > WIDE_SPM
+  __l3_heap_start = .;
 
   /* Discard sections */
   /DISCARD/ : { *(.riscv.attributes) *(.comment) }

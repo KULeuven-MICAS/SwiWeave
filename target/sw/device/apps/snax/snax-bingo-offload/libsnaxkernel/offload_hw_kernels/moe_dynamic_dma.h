@@ -13,17 +13,13 @@ static inline int32_t __moe_dyn_xdma_start_copy(uint64_t dst_addr, uint64_t src_
     // xdma_memcpy_1d_fast_full_addr: 30 CSR writes (vs 60 for
     // xdma_disable_all_extensions+xdma_memcpy_1d_full_addr).
     // Skips clearing 15 unused multicast dst slots (saves 30 writes).
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_START);
     xdma_memcpy_1d_fast_full_addr(src_addr, dst_addr, bytes);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_END);
     return xdma_start();
 }
 
 static inline void __moe_dyn_wait_xdma(uint64_t dst_addr, uint64_t src_addr, int32_t task_id)
 {
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_WAIT_START);
     xdma_wait_task(src_addr, dst_addr, (uint32_t)task_id);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_WAIT_END);
 }
 
 static inline uint32_t __moe_dyn_slot_active_this_round(
@@ -50,9 +46,7 @@ static inline uint32_t __moe_dyn_copy_pair(uint32_t binding,
     if (binding == 1u) {
         __moe_dyn_idma_copy(dst0_addr, src0_addr, bytes);
         __moe_dyn_idma_copy(dst1_addr, src1_addr, bytes);
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_IDMA_WAIT_START);
         snrt_dma_wait_all();
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_IDMA_WAIT_END);
         return BINGO_RET_SUCC;
     }
 
@@ -60,15 +54,11 @@ static inline uint32_t __moe_dyn_copy_pair(uint32_t binding,
         /* Both copies have the same 1D shape. Configure the 26 invariant CSRs
          * once, then use xDMA's committed-task FIFO: START snapshots copy 0,
          * allowing copy 1's four address CSRs to be written while copy 0 runs. */
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_START);
         (void)xdma_memcpy_1d_fast_configure(bytes);
         xdma_memcpy_fast_set_addresses(src0_addr, dst0_addr);
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_END);
         int32_t xdma_task0 = xdma_start();
 
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_START);
         xdma_memcpy_fast_set_addresses(src1_addr, dst1_addr);
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_END);
         int32_t xdma_task1 = xdma_start();
 
         __moe_dyn_wait_xdma(dst0_addr, src0_addr, xdma_task0);
@@ -79,9 +69,7 @@ static inline uint32_t __moe_dyn_copy_pair(uint32_t binding,
     // binding == 3 (BOTH): xDMA dst1 + iDMA dst0 并行
     int32_t xdma_task = __moe_dyn_xdma_start_copy(dst1_addr, src1_addr, bytes);
     __moe_dyn_idma_copy(dst0_addr, src0_addr, bytes);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_IDMA_WAIT_START);
     snrt_dma_wait_all();
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_IDMA_WAIT_END);
     __moe_dyn_wait_xdma(dst1_addr, src1_addr, xdma_task);
     return BINGO_RET_SUCC;
 }
@@ -94,9 +82,6 @@ typedef struct {
     uint32_t wait_idma;
     int32_t xdma_task0;
     int32_t xdma_task1;
-#ifdef BINGO_MOE_IDMA_2D_PROBE_COUNTERS
-    uint32_t probe_start;
-#endif
 } __moe_dyn_2d_pair_pending_t;
 
 __attribute__((always_inline)) static inline void __moe_dyn_start_pair_2d(
@@ -117,45 +102,21 @@ __attribute__((always_inline)) static inline void __moe_dyn_start_pair_2d(
     pending->xdma_task1 = -1;
 
     if (binding == MOE_DYN_DMA_IDMA) {
-#ifdef BINGO_MOE_IDMA_2D_PROBE_COUNTERS
-        const enum snrt_perf_cnt_type probe_types[] = {
-            SNRT_PERF_CNT_DMA_BUSY,
-            SNRT_PERF_CNT_DMA_AR_DONE,
-            SNRT_PERF_CNT_DMA_R_DONE,
-            SNRT_PERF_CNT_DMA_AW_DONE,
-            SNRT_PERF_CNT_DMA_W_DONE,
-            SNRT_PERF_CNT_DMA_B_DONE,
-            SNRT_PERF_CNT_DMA_AR_STALL,
-            SNRT_PERF_CNT_DMA_AW_STALL,
-            SNRT_PERF_CNT_TCDM_ACCESSED,
-            SNRT_PERF_CNT_TCDM_CONGESTED,
-        };
-        for (uint32_t i = 0u; i < 10u; i++) {
-            snrt_reset_perf_counter((enum snrt_perf_cnt)i);
-            snrt_start_perf_counter(
-                (enum snrt_perf_cnt)i, probe_types[i], 0u);
-        }
-        pending->probe_start = snrt_mcycle();
-#endif
-        BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_START);
         snrt_dma_start_2d_wideptr(
             dst0_addr, src0_addr, MOE_BANK_WEIGHT_ROW_BYTES,
             MOE_BANK_TCDM_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES, repeats);
         snrt_dma_start_2d_wideptr(
             dst1_addr, src1_addr, MOE_BANK_WEIGHT_ROW_BYTES,
             MOE_BANK_TCDM_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES, repeats);
-        BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_END);
         pending->wait_idma = 1u;
         return;
     }
 
     if (binding == MOE_DYN_DMA_XDMA) {
         if (configure_xdma != 0u) {
-            BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_START);
             xdma_memcpy_2d_fast_configure(
                 MOE_BANK_WEIGHT_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES,
                 MOE_BANK_TCDM_ROW_BYTES, repeats);
-            BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_END);
         }
         xdma_memcpy_fast_set_addresses(src0_addr, dst0_addr);
         pending->xdma_task0 = xdma_start_remote();
@@ -165,19 +126,15 @@ __attribute__((always_inline)) static inline void __moe_dyn_start_pair_2d(
     }
 
     if (configure_xdma != 0u) {
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_START);
         xdma_memcpy_2d_fast_configure(
             MOE_BANK_WEIGHT_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES,
             MOE_BANK_TCDM_ROW_BYTES, repeats);
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_END);
     }
     xdma_memcpy_fast_set_addresses(src1_addr, dst1_addr);
     pending->xdma_task0 = xdma_start_remote();
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_START);
     snrt_dma_start_2d_wideptr(
         dst0_addr, src0_addr, MOE_BANK_WEIGHT_ROW_BYTES,
         MOE_BANK_TCDM_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES, repeats);
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_END);
     pending->wait_idma = 1u;
 }
 
@@ -197,21 +154,17 @@ __attribute__((always_inline)) static inline void __moe_dyn_start_single_2d(
     pending->xdma_task1 = -1;
 
     if (binding == MOE_DYN_DMA_IDMA) {
-        BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_START);
         snrt_dma_start_2d_wideptr(
             dst_addr, src_addr, MOE_BANK_WEIGHT_ROW_BYTES,
             MOE_BANK_TCDM_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES, repeats);
-        BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_END);
         pending->wait_idma = 1u;
         return;
     }
 
     if (configure_xdma != 0u) {
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_START);
         xdma_memcpy_2d_fast_configure(
             MOE_BANK_WEIGHT_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES,
             MOE_BANK_TCDM_ROW_BYTES, repeats);
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_END);
     }
     xdma_memcpy_fast_set_addresses(src_addr, dst_addr);
     pending->xdma_task0 = xdma_start_remote();
@@ -230,71 +183,35 @@ __moe_dyn_start_single_2d_idma(
     uint64_t src_addr,
     uint32_t bytes)
 {
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_START);
     snrt_dma_start_2d_wideptr(
         dst_addr, src_addr, MOE_BANK_WEIGHT_ROW_BYTES,
         MOE_BANK_TCDM_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES,
         bytes / MOE_BANK_WEIGHT_ROW_BYTES);
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_END);
 }
 
 __attribute__((always_inline)) static inline void
 __moe_dyn_wait_single_2d_idma(void)
 {
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_RUN_START);
     snrt_dma_wait_all();
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_RUN_END);
 }
 
 __attribute__((always_inline)) static inline void
 __moe_dyn_wait_single_2d_xdma(int32_t task_id)
 {
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_WAIT_START);
     xdma_remote_wait((uint32_t)task_id);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_WAIT_END);
 }
 
 __attribute__((always_inline)) static inline void __moe_dyn_wait_pair_2d(
     __moe_dyn_2d_pair_pending_t *pending)
 {
     if (pending->wait_idma != 0u) {
-        BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_RUN_START);
         snrt_dma_wait_all();
-        BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_RUN_END);
-#ifdef BINGO_MOE_IDMA_2D_PROBE_COUNTERS
-        if (pending->binding == MOE_DYN_DMA_IDMA) {
-            uint32_t probe_cycles = snrt_mcycle() - pending->probe_start;
-            for (uint32_t i = 0u; i < 10u; i++) {
-                snrt_stop_perf_counter((enum snrt_perf_cnt)i);
-            }
-            printf_safe(
-                "IDMA2D_PROBE cycles=%u busy=%u ar=%u r=%u aw=%u w=%u "
-                "b=%u ar_stall=%u aw_stall=%u tcdm=%u tcdm_cong=%u "
-                "rows=%u\r\n",
-                probe_cycles,
-                snrt_get_perf_counter(SNRT_PERF_CNT0),
-                snrt_get_perf_counter(SNRT_PERF_CNT1),
-                snrt_get_perf_counter(SNRT_PERF_CNT2),
-                snrt_get_perf_counter(SNRT_PERF_CNT3),
-                snrt_get_perf_counter(SNRT_PERF_CNT4),
-                snrt_get_perf_counter(SNRT_PERF_CNT5),
-                snrt_get_perf_counter(SNRT_PERF_CNT6),
-                snrt_get_perf_counter(SNRT_PERF_CNT7),
-                snrt_get_perf_counter(SNRT_PERF_CNT8),
-                snrt_get_perf_counter(SNRT_PERF_CNT9),
-                2u * pending->repeats);
-        }
-#endif
     }
     if (pending->xdma_task0 >= 0) {
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_WAIT_START);
         xdma_remote_wait((uint32_t)pending->xdma_task0);
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_WAIT_END);
     }
     if (pending->xdma_task1 >= 0) {
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_WAIT_START);
         xdma_remote_wait((uint32_t)pending->xdma_task1);
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_WAIT_END);
     }
 }
 
@@ -609,11 +526,9 @@ __moe_dyn_start_both_2d_preloaded_xdma(
 {
     uint32_t repeats = bytes / MOE_BANK_WEIGHT_ROW_BYTES;
     int32_t previous = __moe_dyn_xdma_start_remote_begin();
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_START);
     snrt_dma_start_2d_wideptr(
         dst0_addr, src0_addr, MOE_BANK_WEIGHT_ROW_BYTES,
         MOE_BANK_TCDM_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES, repeats);
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_END);
     return __moe_dyn_xdma_start_remote_commit(previous);
 }
 
@@ -626,14 +541,12 @@ __moe_dyn_start_pair_2d_idma(
     uint32_t bytes)
 {
     uint32_t repeats = bytes / MOE_BANK_WEIGHT_ROW_BYTES;
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_START);
     snrt_dma_start_2d_wideptr(
         dst0_addr, src0_addr, MOE_BANK_WEIGHT_ROW_BYTES,
         MOE_BANK_TCDM_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES, repeats);
     snrt_dma_start_2d_wideptr(
         dst1_addr, src1_addr, MOE_BANK_WEIGHT_ROW_BYTES,
         MOE_BANK_TCDM_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES, repeats);
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_END);
 }
 
 __attribute__((always_inline)) static inline int32_t
@@ -661,12 +574,8 @@ __moe_dyn_wait_pair_2d_xdma(int32_t last_task)
 __attribute__((always_inline)) static inline void
 __moe_dyn_wait_both_2d(int32_t xdma_task)
 {
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_RUN_START);
     snrt_dma_wait_all();
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_RUN_END);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_WAIT_START);
     xdma_remote_wait((uint32_t)xdma_task);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_WAIT_END);
 }
 
 __attribute__((always_inline)) static inline void __moe_dyn_copy_pair_2d(
@@ -783,10 +692,8 @@ __moe_dyn_prepare_store_xdma(
     uint64_t src = __moe_dyn_l1_wide(__moe_dyn_output_base(cfg, st));
     uint32_t first_page_tokens = cfg->ntokens < MOE_BANK_TOKEN_LANES ?
         cfg->ntokens : MOE_BANK_TOKEN_LANES;
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_START);
     __moe_bank_configure_store(
         src, dst, first_page_tokens, st->A_token_bytes);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_END);
 }
 
 /* Final S4 block with a following store.  Launch every weight transfer before
@@ -813,24 +720,20 @@ __moe_dyn_start_final_pair_2d_and_prepare_store(
     pending->xdma_task0 = -1;
     pending->xdma_task1 = -1;
     if (binding == MOE_DYN_DMA_IDMA) {
-        BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_START);
         snrt_dma_start_2d_wideptr(
             dst0_addr, src0_addr, MOE_BANK_WEIGHT_ROW_BYTES,
             MOE_BANK_TCDM_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES, repeats);
         snrt_dma_start_2d_wideptr(
             dst1_addr, src1_addr, MOE_BANK_WEIGHT_ROW_BYTES,
             MOE_BANK_TCDM_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES, repeats);
-        BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_END);
         __moe_dyn_prepare_store_xdma(cfg, st);
         return;
     }
 
     if (configure_xdma != 0u) {
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_START);
         xdma_memcpy_2d_fast_configure(
             MOE_BANK_WEIGHT_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES,
             MOE_BANK_TCDM_ROW_BYTES, repeats);
-        BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_END);
     }
 
     if (binding == MOE_DYN_DMA_XDMA) {
@@ -844,11 +747,9 @@ __moe_dyn_start_final_pair_2d_and_prepare_store(
         return;
     }
 
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_START);
     snrt_dma_start_2d_wideptr(
         dst0_addr, src0_addr, MOE_BANK_WEIGHT_ROW_BYTES,
         MOE_BANK_TCDM_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES, repeats);
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_END);
     xdma_memcpy_fast_set_addresses(src1_addr, dst1_addr);
     int32_t task0 = (int32_t)xdma_start_remote();
     pending->xdma_task0 = task0;

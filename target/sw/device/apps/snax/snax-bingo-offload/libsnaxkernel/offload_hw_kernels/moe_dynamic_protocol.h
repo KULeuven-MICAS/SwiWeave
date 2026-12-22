@@ -124,12 +124,10 @@ static inline void __moe_prepare_pair_xdma_shape(
     uint32_t binding, uint32_t bytes, uint32_t stage)
 {
     if (__moe_dyn_binding_uses_xdma(binding) == 0u) return;
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_START);
     xdma_memcpy_2d_fast_configure(
         MOE_BANK_WEIGHT_ROW_BYTES, MOE_BANK_WEIGHT_ROW_BYTES,
         MOE_BANK_TCDM_ROW_BYTES,
         bytes / MOE_BANK_WEIGHT_ROW_BYTES);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_END);
     __moe_pipeline_publish(
         &__moe_s1_dma_ctrl(blk)->xdma_prepared_stage, stage);
 }
@@ -165,7 +163,6 @@ static inline void __moe_prepare_phase_xdma_shape(
     uint32_t phase_blocks = __moe_s4_blocks_in_phase(block_count, phase);
     uint32_t spatial_stride = XDMA_WIDTH / XDMA_SPATIAL_CHAN;
 
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_START);
     snax_write_xdma_cfg_reg(XDMA_DST_ENABLE_PTR, 0u);
     snax_write_xdma_cfg_reg(XDMA_SRC_SPATIAL_STRIDE_PTR, spatial_stride);
     snax_write_xdma_cfg_reg(XDMA_DST_SPATIAL_STRIDE_PTR, spatial_stride);
@@ -204,7 +201,6 @@ static inline void __moe_prepare_phase_xdma_shape(
     snax_write_xdma_cfg_reg(XDMA_SRC_ENABLED_CHAN_PTR, 0xffffffffu);
     snax_write_xdma_cfg_reg(XDMA_DST_ENABLED_CHAN_PTR, 0xffffffffu);
     snax_write_xdma_cfg_reg(XDMA_DST_ENABLED_BYTE_PTR, 0xffffffffu);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_DMA_XDMA_CFG_END);
     __moe_pipeline_publish(
         &__moe_s1_dma_ctrl(blk)->xdma_prepared_stage,
         prepared_stage);

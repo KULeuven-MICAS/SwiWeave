@@ -24,9 +24,7 @@ __moe_s2pf_start_both_phase(
     uint32_t phase)
 {
     int32_t previous = __moe_dyn_xdma_start_remote_begin();
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_START);
     __moe_s2pf_submit_idma_phase(s2, phase, 0u);
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_END);
     return __moe_dyn_xdma_start_remote_commit(previous);
 }
 
@@ -89,12 +87,10 @@ __moe_s2pf_run_xdma(
 __attribute__((always_inline)) static inline void
 __moe_s2pf_run_idma(const __moe_s2_prefetch_ctrl_t *s2)
 {
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_START);
     for (uint32_t phase = 0u; phase < 2u; phase++) {
         __moe_s2pf_submit_idma_phase(s2, phase, 0u);
         __moe_s2pf_submit_idma_phase(s2, phase, 1u);
     }
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_END);
     __moe_dyn_wait_single_2d_idma();
 }
 
@@ -109,13 +105,7 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_prefetch_s2(void *arg)
         (__snax_bingo_kernel_moe_dynamic_expert_args_t *)(uintptr_t)
         blk->task_arg_addr;
     __moe_s2_prefetch_ctrl_t *s2 = __moe_s2_prefetch_ctrl(blk);
-    MOE_PROFILE_BEGIN(profile);
     if (!__moe_dyn_slot_active_this_round(cfg, st) || s2->valid == 0u) {
-        MOE_PROFILE_COMMIT(
-            arg, cfg, profile, MOE_PROFILE_STAGE_PREFETCH_S2,
-            MOE_PROFILE_RESOURCE_NONE, 0u, 0u,
-            MOE_PROFILE_FLAG_SKIPPED | MOE_PROFILE_FLAG_NO_PREFETCH,
-            BINGO_RET_SUCC);
         return BINGO_RET_SUCC;
     }
     if (MOE_DYN_CTRL_S2PF_EARLY(cfg->ctrl) == 0u &&
@@ -124,10 +114,8 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_prefetch_s2(void *arg)
         __moe_s1_dma_ctrl_t *s1 = __moe_s1_dma_ctrl(blk);
         __moe_pipeline_wait(&s1->compute_done, s1->block_count);
     }
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_PREFETCH_S2_START);
     uint32_t half_bytes = s2->half_bytes;
     uint32_t dma_binding = s2->binding;
-    MOE_PROFILE_RESOURCE_BEGIN(profile);
     if (dma_binding == MOE_DYN_DMA_BOTH) {
         __moe_s2pf_run_both(blk, cfg, st, s2);
     } else if (dma_binding == MOE_DYN_DMA_XDMA) {
@@ -135,17 +123,6 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_prefetch_s2(void *arg)
     } else {
         __moe_s2pf_run_idma(s2);
     }
-    MOE_PROFILE_RESOURCE_END(profile);
-    MOE_INDIV_PRINT(
-        "[INDIV_PREFETCH_S2_DONE] C%u slot=%u eid=%u target_eid=%u "
-        "dma=%u bytes=%u rc=%u\r\n",
-        snrt_cluster_idx(), MOE_DYN_CTRL_SLOT_ID(cfg->ctrl), cfg->expert_id,
-        s2->reserved, dma_binding, half_bytes, BINGO_RET_SUCC);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_PREFETCH_S2_END);
-    MOE_PROFILE_COMMIT(
-        arg, cfg, profile, MOE_PROFILE_STAGE_PREFETCH_S2,
-        __moe_profile_dma_resource(dma_binding), 0u,
-        2u * half_bytes, 0u, BINGO_RET_SUCC);
     return BINGO_RET_SUCC;
 }
 
@@ -154,15 +131,11 @@ __moe_s4pf_phase_marker(uint32_t phase, uint32_t begin)
 {
     if (phase == 0u) {
         if (begin != 0u) {
-            BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_S4PF_PHASE0_START);
         } else {
-            BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_S4PF_PHASE0_END);
         }
     } else {
         if (begin != 0u) {
-            BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_S4PF_PHASE1_START);
         } else {
-            BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_S4PF_PHASE1_END);
         }
     }
 }
@@ -196,7 +169,6 @@ __moe_s4pf_phase_idma(
     __moe_s4pf_phase_marker(phase, 1u);
     uint32_t block_bytes = st->indiv_B_block_stride;
     uint32_t repeats = block_bytes / MOE_BANK_WEIGHT_ROW_BYTES;
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_START);
     for (uint32_t n = phase; n < st->s1_block_count; n += 2u) {
         snrt_dma_start_2d_wideptr(
             __moe_dyn_l1_wide(__moe_bank_weight_block_addr(
@@ -211,7 +183,6 @@ __moe_s4pf_phase_idma(
             MOE_BANK_WEIGHT_ROW_BYTES, MOE_BANK_TCDM_ROW_BYTES,
             MOE_BANK_WEIGHT_ROW_BYTES, repeats);
     }
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_END);
     __moe_s4pf_prepare_store(cfg, st, prepare_store);
     __moe_dyn_wait_pair_2d_idma();
     __moe_s4pf_phase_marker(phase, 0u);
@@ -275,7 +246,6 @@ __moe_s4pf_phase_both(
     int32_t previous = __moe_dyn_xdma_start_remote_begin();
     uint32_t block_bytes = st->indiv_B_block_stride;
     uint32_t repeats = block_bytes / MOE_BANK_WEIGHT_ROW_BYTES;
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_START);
     for (uint32_t n = phase; n < st->s1_block_count; n += 2u) {
         snrt_dma_start_2d_wideptr(
             __moe_dyn_l1_wide(__moe_bank_weight_block_addr(
@@ -284,7 +254,6 @@ __moe_s4pf_phase_both(
             MOE_BANK_WEIGHT_ROW_BYTES, MOE_BANK_TCDM_ROW_BYTES,
             MOE_BANK_WEIGHT_ROW_BYTES, repeats);
     }
-    BINGO_TRACE_MARKER(BINGO_TRACE_IDMA_CFG_END);
     int32_t xdma_task = __moe_dyn_xdma_start_remote_commit(previous);
     if (preload_next_phase != 0u) {
         uint32_t next_phase = phase ^ 1u;
@@ -402,7 +371,6 @@ __moe_s4pf_run_both(
  * exchanging phase ownership with the S4 compute worker. */
 SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_prefetch_s4(void *arg)
 {
-    MOE_PROFILE_BEGIN(profile);
     const __snax_bingo_kernel_moe_dynamic_expert_block_args_t *blk =
         (const __snax_bingo_kernel_moe_dynamic_expert_block_args_t *)arg;
     const __snax_bingo_moe_dynamic_expert_static_args_t *st =
@@ -414,11 +382,6 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_prefetch_s4(void *arg)
     __moe_s2_prefetch_ctrl_t *s2 = __moe_s2_prefetch_ctrl(blk);
     uint32_t slot = MOE_DYN_DMA_SLOT_S4_PREFETCH;
     if (!__moe_dyn_slot_active_this_round(cfg, st)) {
-        MOE_PROFILE_COMMIT(
-            arg, cfg, profile, MOE_PROFILE_STAGE_PREFETCH_S4,
-            MOE_PROFILE_RESOURCE_NONE, 0u, 0u,
-            MOE_PROFILE_FLAG_SKIPPED | MOE_PROFILE_FLAG_CTRL_SKIP,
-            BINGO_RET_SUCC);
         return BINGO_RET_SUCC;
     }
 
@@ -440,15 +403,9 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_prefetch_s4(void *arg)
             __moe_pipeline_publish(&s2->store_prepared, 1u);
         }
         __moe_pipeline_publish(&s2->reserved, 2u);
-        MOE_PROFILE_COMMIT(
-            arg, cfg, profile, MOE_PROFILE_STAGE_PREFETCH_S4,
-            MOE_PROFILE_RESOURCE_NONE, 0u, 0u,
-            MOE_PROFILE_FLAG_SKIPPED | MOE_PROFILE_FLAG_NO_PREFETCH,
-            BINGO_RET_SUCC);
         return BINGO_RET_SUCC;
     }
 
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_PREFETCH_S4_START);
     uint32_t weight_eid = MOE_DYN_DMA_EID(cfg->dma_slot_eids, slot);
     uint32_t weight_bytes = st->indiv_B_expert_stride;
     uint64_t gate_src = st->indiv_gate_B_l3 +
@@ -465,7 +422,6 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_prefetch_s4(void *arg)
             &s2->compute_done, st->s3_block_count - 1u);
     }
 
-    MOE_PROFILE_RESOURCE_BEGIN(profile);
     if (dma_binding == MOE_DYN_DMA_BOTH) {
         __moe_s4pf_run_both(
             blk, cfg, st, s2, gate_src, up_src,
@@ -483,18 +439,7 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_prefetch_s4(void *arg)
     if (__moe_dyn_has_output(cfg) != 0u) {
         __moe_pipeline_publish(&s2->store_prepared, 1u);
     }
-    MOE_PROFILE_RESOURCE_END(profile);
 
-    MOE_INDIV_PRINT(
-        "[INDIV_PREFETCH_S4_PHASE_DONE] C%u slot=%u eid=%u "
-        "target_eid=%u dma=%u bytes=%u rc=%u\r\n",
-        snrt_cluster_idx(), MOE_DYN_CTRL_SLOT_ID(cfg->ctrl), cfg->expert_id,
-        expert_id, dma_binding, weight_bytes, BINGO_RET_SUCC);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_PREFETCH_S4_END);
-    MOE_PROFILE_COMMIT(
-        arg, cfg, profile, MOE_PROFILE_STAGE_PREFETCH_S4,
-        __moe_profile_dma_resource(dma_binding), 0u,
-        2u * weight_bytes, 0u, BINGO_RET_SUCC);
     return BINGO_RET_SUCC;
 }
 

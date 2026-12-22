@@ -5,10 +5,10 @@
 OUTPUT_ARCH( "riscv" )
 ENTRY(_start)
 
-/* Memory section should be provided in a separate, platform-specific */
-/* file. It should define at least the L1 and L3 memory blocks. */
-
-/* INCLUDE directive will be replaced by Makefile with correct origin file */
+L3_ORIGIN = @ORIGIN@;
+MEMORY {
+  L3 (rwxa) : ORIGIN = L3_ORIGIN, LENGTH = 0x100000000 - L3_ORIGIN
+}
 
 SECTIONS
 {

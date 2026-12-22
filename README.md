@@ -2,9 +2,7 @@
 
 SwiWeave is a four-cluster SoC for mixture-of-experts (MoE) inference. This
 repository includes the load-aware hardware scheduler, the dual-VersaCore
-SwiGLU datapath and two runnable examples. The [full multi-cluster MoE](target/sw/moe_full/README.md)
-runs a 32-token Bingo graph on INT16 × INT4 hardware. The original four-token
-FP16 × INT4 example checks its combined outputs against a reference.
+SwiGLU datapath, the SoC integration and one self-checking MoE layer.
 
 ## RTL architecture
 
@@ -105,7 +103,7 @@ all 64 values against a [generated reference](target/sw/moe/src/generate.py)
 with an absolute tolerance of `1e-4`. The eight assignments in the UART
 message count routed rows only.
 
-## Run the four-token self-check
+## Run the full SoC simulation
 
 Start a shell in the HeMAiA build image from the
 repository root. The image provides Bender, the RISC-V toolchain, Python
@@ -152,17 +150,11 @@ application, SoC and simulator files. For Questa, run `make soc-prepare`,
 then `make soc-compile` and `make soc-run` with a licensed installation
 at the same checkout path.
 
-## Full Bingo MoE workload
+## Run the hardware-dispatched MoE example
 
-The original optimized multi-cluster graph is available in [target/sw/moe_full](target/sw/moe_full/README.md). It uses 32 tokens, 64 routed experts, two shared experts and the roundeodo Bingo compiler and kernel library. Its default configuration is INT16 × INT4 (`hemaia_4cluster_singlechip.hjson`). The small FP16 self-check remains the `make simulate` entry point.
-
-```sh
-make full-sw
-make full-apps
-make simulate-full VLT_JOBS=2
-```
-
-For Questa use `make full-prepare`, `make full-compile`, and `make full-run`. Choose `MOE_TOTAL_TOKENS=8` for a smaller full-graph example.
+After `make deps`, run `make simulate-hw` for the [32-token example](target/sw/moe_hw).
+For Questa, run `make hw-prepare`, `make hw-compile`, then `make hw-run`.
+For eight tokens, add `MOE_TOTAL_TOKENS=8` to `make simulate-hw` or `make hw-prepare`.
 
 ## IP acknowledgments
 
@@ -179,8 +171,6 @@ available.
 
 The SoC integration derives from
 [HeMAiA](https://github.com/KULeuven-MICAS/HeMAiA/tree/5e809cf2b35dcb324bf7bf84e5e00bca599da77b).
-The scheduler derives from
-[HW_Scheduler](https://github.com/roundeodo/HW_Scheduler/tree/d5ad95ce1a62e3cecc557d292793ab7e4109b29d).
 [SNAX](https://github.com/wenbo-li-ee/snax_cluster/tree/e114fb5540b60f6b8ee04b4c9851df883ec97869)
 generates the VersaCores, streamers and cluster wrappers from the
 [cluster configuration](hw/swiglu/cluster.hjson). The floating-point

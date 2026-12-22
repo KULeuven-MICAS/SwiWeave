@@ -191,7 +191,6 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_dual_vc_l15_moe_full(void *arg)
     uint32_t rscl_shift = ((uint32_t *)arg)[3];
 
     /* Configure and start Mode 0. */
-    BINGO_TRACE_MARKER(BINGO_TRACE_L15_FULL_CFG_START);
     __l15_cfg_mode0_streamer(cfg, tcdm_base);
     moe_set_dual_versacore_mode(0);
     moe_set_dual_versacore_csr(
@@ -199,13 +198,10 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_dual_vc_l15_moe_full(void *arg)
     moe_set_dual_versacore_rescale0(0, rscl_mult, 0, rscl_shift);
     moe_set_dual_versacore_rescale1(0, rscl_mult, 0, rscl_shift);
     moe_set_dual_versacore_rescale_mul(0, rscl_mult, 0, rscl_shift);
-    BINGO_TRACE_MARKER(BINGO_TRACE_L15_FULL_CFG_END);
 
-    BINGO_TRACE_MARKER(BINGO_TRACE_L15_FULL_MODE0_START);
     moe_start_dual_vc_and_streamer();
 
     /* Non-START writes fill the staging CSR bank while Mode 0 is active. */
-    BINGO_TRACE_MARKER(BINGO_TRACE_L15_FULL_CFG1_START);
     __l15_cfg_mode1_streamer(cfg, tcdm_base);
     moe_set_dual_versacore_mode(1);
     uint32_t mode1_output_tiles =
@@ -214,16 +210,12 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_dual_vc_l15_moe_full(void *arg)
         1, cfg->K1, mode1_output_tiles, 0, cfg->array_shape, 0);
     moe_set_dual_versacore_rescale0(0, rscl_mult, 0, rscl_shift);
     moe_set_dual_versacore_rescale1(0, rscl_mult, 0, rscl_shift);
-    BINGO_TRACE_MARKER(BINGO_TRACE_L15_FULL_CFG1_END);
 
     moe_wait_dual_vc_and_streamer();
-    BINGO_TRACE_MARKER(BINGO_TRACE_L15_FULL_MODE0_END);
 
     /* Publish the preloaded Mode 1 bank. */
-    BINGO_TRACE_MARKER(BINGO_TRACE_L15_FULL_MODE1_START);
     moe_start_dual_vc_and_streamer();
     moe_wait_dual_vc_and_streamer();
-    BINGO_TRACE_MARKER(BINGO_TRACE_L15_FULL_MODE1_END);
 
     return BINGO_RET_SUCC;
 }

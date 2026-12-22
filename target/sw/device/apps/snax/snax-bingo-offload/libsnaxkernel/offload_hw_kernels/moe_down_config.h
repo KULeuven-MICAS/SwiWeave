@@ -20,7 +20,6 @@ __moe_configure_down(
     uint32_t rscl_mult,
     uint32_t rscl_shift)
 {
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_START);
     uint32_t meshRow = __moe_dyn_shape_m(array_shape);
     uint32_t meshCol = __moe_dyn_meshcol(array_shape);
     uint32_t d_beats_per_row = meshCol / 4u;
@@ -121,7 +120,6 @@ __moe_configure_down(
     moe_set_dual_versacore_rescale0(0, rscl_mult, 0, rscl_shift);
     moe_set_dual_versacore_rescale1(0, rscl_mult, 0, rscl_shift);
 
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_END);
 }
 __attribute__((always_inline)) static inline void
 __moe_configure_down_shape_c(
@@ -144,7 +142,6 @@ __moe_configure_down_shape_c(
     uint32_t rscl_mult,
     uint32_t rscl_shift)
 {
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_START);
 
     csrw_ss(BASE_PTR_READER_0_LOW, A_addr);
     csrw_ss(S_STRIDE_BASE_READER_0+0, 8u);
@@ -233,5 +230,4 @@ __moe_configure_down_shape_c(
     moe_set_dual_versacore_rescale0(0, rscl_mult, 0, rscl_shift);
     moe_set_dual_versacore_rescale1(0, rscl_mult, 0, rscl_shift);
 
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_END);
 }

@@ -120,12 +120,8 @@ void uartdpi_write(void *ctx_void, int data) {
 
     struct uartdpi_ctx *ctx = (struct uartdpi_ctx *)ctx_void;
 
-    // In a batch run nobody drains the nonblocking PTY. Keep the file complete.
-    do {
-        rv = write(ctx->host, &c, 1);
-    } while (rv < 0 && errno == EINTR);
-    assert((rv == 1 || (rv < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) &&
-           "Write to pseudo-terminal failed.");
+    rv = write(ctx->host, &c, 1);
+    assert(rv == 1 && "Write to pseudo-terminal failed.");
 
     if (ctx->log_file) {
         rv = fwrite(&c, sizeof(char), 1, ctx->log_file);

@@ -1,4 +1,4 @@
-// Dynamic MoE constants, control records, profiling, and common utilities.
+// Dynamic MoE constants, control records, and common utilities.
 #pragma once
 
 #define MOE_DUAL_VC_BANK_WIDTH 64u
@@ -112,118 +112,7 @@ _Static_assert(sizeof(__moe_s2_prefetch_ctrl_t) <= 64u,
 // D writer: 4-lane postproc, single-port output = always 1 channel
 #define MOE_DUAL_VC_CHAN_EN_D              0x00000001u
 
-#ifndef BINGO_DEBUG_LEVEL
-#define BINGO_DEBUG_LEVEL 0
-#endif
 
-#ifndef MOE_INDIV_BRINGUP
-#define MOE_INDIV_BRINGUP 0
-#endif
-
-#if MOE_INDIV_BRINGUP
-#define MOE_INDIV_PRINT(...) printf_safe(__VA_ARGS__)
-#else
-#define MOE_INDIV_PRINT(...) do { } while (0)
-#endif
-
-#if MOE_RUNTIME_TIMING >= 1
-typedef struct {
-    uint32_t start;
-    uint32_t resource_start;
-    uint32_t resource_end;
-    uint32_t peer_wait;
-    uint32_t resource_units;
-} __moe_runtime_timing_local_t;
-
-static inline void __moe_profile_commit(
-    void *arg,
-    const __snax_bingo_kernel_moe_dynamic_expert_args_t *cfg,
-    __moe_runtime_timing_local_t *profile,
-    uint32_t stage,
-    uint32_t resource,
-    uint32_t block,
-    uint32_t units,
-    uint32_t flags,
-    uint32_t result)
-{
-    if (profile->resource_start == 0u) {
-        profile->resource_start = profile->start;
-        profile->resource_end = profile->start;
-    }
-
-    bingo_kernel_scratchpad_t *sp = BINGO_GET_SP(
-        arg, __snax_bingo_kernel_moe_dynamic_expert_block_args_t);
-    sp->reserved[MOE_SP_PROFILE_MAGIC_IDX] = 0u;
-    sp->start_time = profile->start;
-    sp->reserved[MOE_SP_PROFILE_META_IDX] = MOE_PROFILE_META(
-        stage, resource, snrt_cluster_idx(), snrt_cluster_core_idx(), block);
-    sp->reserved[MOE_SP_PROFILE_TASK_IDX] = MOE_PROFILE_TASK(
-        (cfg->ctrl >> 14u) & 0x3fu, cfg->expert_id, cfg->ntokens);
-    sp->reserved[MOE_SP_PROFILE_RESOURCE_START_IDX] = profile->resource_start;
-    sp->reserved[MOE_SP_PROFILE_RESOURCE_END_IDX] = profile->resource_end;
-    sp->reserved[MOE_SP_PROFILE_PEER_WAIT_IDX] = profile->peer_wait;
-    sp->reserved[MOE_SP_PROFILE_UNITS_IDX] = units;
-    sp->reserved[MOE_SP_PROFILE_RESULT_IDX] = result;
-    sp->reserved[MOE_SP_PROFILE_FLAGS_IDX] = flags | MOE_PROFILE_FLAG_ACTIVE;
-    sp->end_time = snrt_mcycle();
-    sp->reserved[MOE_SP_PROFILE_MAGIC_IDX] = MOE_RUNTIME_TIMING_MAGIC;
-}
-
-#define MOE_SCOPE_PROFILE_BEGIN(name) \
-    __moe_runtime_timing_local_t name = { \
-        .start = snrt_mcycle(), .resource_start = 0u, \
-        .resource_end = 0u, .peer_wait = 0u, .resource_units = 0u }
-#define MOE_SCOPE_PROFILE_COMMIT(arg, cfg, name, stage) \
-    __moe_profile_commit((arg), (cfg), &(name), (stage), \
-        MOE_PROFILE_RESOURCE_NONE, 0u, 0u, 0u, BINGO_RET_SUCC)
-#else
-#define MOE_SCOPE_PROFILE_BEGIN(name)
-#define MOE_SCOPE_PROFILE_COMMIT(...) do { } while (0)
-#endif
-
-#if MOE_RUNTIME_TIMING >= 2
-
-#define MOE_PROFILE_BEGIN(name) \
-    __moe_runtime_timing_local_t name = { \
-        .start = snrt_mcycle(), .resource_start = 0u, \
-        .resource_end = 0u, .peer_wait = 0u, .resource_units = 0u }
-
-#define MOE_PROFILE_WAIT(name, statement) \
-    do { \
-        uint32_t __wait_start = snrt_mcycle(); \
-        statement; \
-        (name).peer_wait += snrt_mcycle() - __wait_start; \
-    } while (0)
-
-#define MOE_PROFILE_RESOURCE_BEGIN(name) \
-    do { (name).resource_start = snrt_mcycle(); } while (0)
-
-#define MOE_PROFILE_RESOURCE_END(name) \
-    do { (name).resource_end = snrt_mcycle(); } while (0)
-
-#define MOE_PROFILE_CAPTURE_VC_COUNTER(name) \
-    do { (name).resource_units = read_dual_vc_perf_counter(); } while (0)
-
-#define MOE_PROFILE_RESOURCE_UNITS(name) ((name).resource_units)
-#define MOE_PROFILE_COMMIT(arg, cfg, name, stage, resource, block, units, flags, result) \
-    __moe_profile_commit((arg), (cfg), &(name), (stage), (resource), \
-                         (block), (units), (flags), (result))
-#else
-#define MOE_PROFILE_BEGIN(name)
-#define MOE_PROFILE_WAIT(name, statement) do { statement; } while (0)
-#define MOE_PROFILE_RESOURCE_BEGIN(name) do { } while (0)
-#define MOE_PROFILE_RESOURCE_END(name) do { } while (0)
-#define MOE_PROFILE_CAPTURE_VC_COUNTER(name) do { } while (0)
-#define MOE_PROFILE_RESOURCE_UNITS(name) 0u
-#define MOE_PROFILE_COMMIT(...) do { } while (0)
-#endif
-
-static inline uint32_t __moe_profile_dma_resource(uint32_t binding)
-{
-    return binding == 1u ? MOE_PROFILE_RESOURCE_IDMA :
-        (binding == 2u ? MOE_PROFILE_RESOURCE_XDMA :
-                         MOE_PROFILE_RESOURCE_DMA_BOTH);
-}
 
 // Zero a TCDM byte range on the current core for semantically observable gaps.
 // base/bytes must be 8-byte aligned.

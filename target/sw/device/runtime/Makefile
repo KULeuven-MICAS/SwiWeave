@@ -40,10 +40,7 @@ INCDIRS += ./generated
 INCDIRS += ./api/
 # SNAX runtime
 INCDIRS += $(SW_DIR)/device/runtime/snax/xdma
-# Pull in every snax-generated SW-header dir. See common.mk for the rationale;
-# mirrored here because the snRuntime build doesn't go through common.mk.
 INCDIRS += $(wildcard $(SNITCH_ROOT)/target/snitch_cluster/sw/snax/*/include)
-INCDIRS += $(SW_DIR)/device/runtime/snax/versacore
 # SNAX kernel lib
 INCDIRS += $(SW_DIR)/device/runtime/libsnaxkernel
 
@@ -62,8 +59,7 @@ SRCS += $(SRC_DIR)/snrt.c
 OBJS        = $(addprefix $(BUILDDIR)/,$(addsuffix .o,$(basename $(notdir $(SRCS)))))
 DEPS        = $(addprefix $(BUILDDIR)/,$(addsuffix .d,$(basename $(notdir $(SRCS)))))
 LIB         = $(BUILDDIR)/libsnRuntime.a
-DUMP        = $(BUILDDIR)/libsnRuntime.dump
-ALL_OUTPUTS = $(DEPS) $(LIB) $(DUMP)
+ALL_OUTPUTS = $(DEPS) $(LIB)
 
 #########
 # Rules #
@@ -91,8 +87,6 @@ $(BUILDDIR)/%.d: $(SRC_DIR)/%.c | $(BUILDDIR)
 $(LIB): $(OBJS) | $(BUILDDIR)
 	$(RISCV_AR) $(RISCV_ARFLAGS) $@ $^
 
-$(DUMP): $(LIB) | $(BUILDDIR)
-	$(RISCV_OBJDUMP) -D $< > $@
 
 ifneq ($(MAKECMDGOALS),clean)
 -include $(DEPS)

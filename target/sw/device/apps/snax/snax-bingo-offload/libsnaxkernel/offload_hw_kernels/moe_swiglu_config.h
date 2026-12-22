@@ -76,7 +76,6 @@ __moe_configure_swiglu(
     int32_t D1ts[4]       = { 0, 0, 0, 0 };   // irrelevant (no iterations)
     int32_t chan_en_D1[1] = { 0 };             // no channels in Mode 0
 
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_START);
     moe_set_dual_versacore_streamer_csr(
         A_addr,  Asl,  Atb,  Ats,  0, chan_en_A,
         Bg_addr, B0sl, B0tb, B0ts, 0, chan_en_B0,
@@ -99,5 +98,4 @@ __moe_configure_swiglu(
     moe_set_dual_versacore_rescale1(0, rscl_mult, 0, rscl_shift);
     moe_set_dual_versacore_rescale_mul(0, rscl_mult, 0, rscl_shift);
 
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_END);
 }

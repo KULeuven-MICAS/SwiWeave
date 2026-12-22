@@ -1,7 +1,6 @@
 // Optimized S3 down-projection pipeline and shared block primitives.
 #pragma once
 
-#include "moe_dynamic_short_pair.h"
 
 __attribute__((always_inline)) static inline void
 __moe_prepare_after_s3_dma(
@@ -21,32 +20,18 @@ __moe_transfer_s3_block_idma(
     uint32_t n,
     uint64_t down_src)
 {
-    MOE_PROFILE_BEGIN(profile);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_LOAD_DOWN_START);
     uint64_t dst0 = 0u;
     uint64_t src0 = 0u;
     uint64_t dst1 = 0u;
     uint64_t src1 = 0u;
     __moe_dyn_s3_pair_addresses(
         st, down_src, n, &dst0, &src0, &dst1, &src1);
-    MOE_PROFILE_RESOURCE_BEGIN(profile);
     __moe_dyn_start_pair_2d_idma(
         dst0, src0, dst1, src1, st->indiv_down_B_block_stride);
     if (n + 1u == st->s3_block_count) {
         __moe_prepare_after_s3_dma(blk, cfg, st);
     }
     __moe_dyn_wait_pair_2d_idma();
-    MOE_PROFILE_RESOURCE_END(profile);
-    MOE_INDIV_PRINT(
-        "[INDIV_LOAD_S3_DONE] C%u slot=%u eid=%u block=%u dma=%u "
-        "bytes=%u rc=%u\r\n",
-        snrt_cluster_idx(), MOE_DYN_CTRL_SLOT_ID(cfg->ctrl), cfg->expert_id,
-        n, MOE_DYN_DMA_IDMA, st->indiv_down_B_block_stride, BINGO_RET_SUCC);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_LOAD_DOWN_END);
-    MOE_PROFILE_COMMIT(
-        (void *)blk, cfg, profile, MOE_PROFILE_STAGE_LOAD_S3,
-        MOE_PROFILE_RESOURCE_IDMA, n,
-        2u * st->indiv_down_B_block_stride, 0u, BINGO_RET_SUCC);
 }
 
 __attribute__((always_inline)) static inline void
@@ -57,15 +42,12 @@ __moe_transfer_s3_block_xdma(
     uint32_t n,
     uint64_t down_src)
 {
-    MOE_PROFILE_BEGIN(profile);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_LOAD_DOWN_START);
     uint64_t dst0 = 0u;
     uint64_t src0 = 0u;
     uint64_t dst1 = 0u;
     uint64_t src1 = 0u;
     __moe_dyn_s3_pair_addresses(
         st, down_src, n, &dst0, &src0, &dst1, &src1);
-    MOE_PROFILE_RESOURCE_BEGIN(profile);
     int32_t last_task = __moe_dyn_start_pair_2d_preloaded_xdma(
         dst1, src1);
     if (n + 1u < st->s3_block_count) {
@@ -75,18 +57,6 @@ __moe_transfer_s3_block_xdma(
         __moe_prepare_after_s3_dma(blk, cfg, st);
     }
     __moe_dyn_wait_pair_2d_xdma(last_task);
-    MOE_PROFILE_RESOURCE_END(profile);
-    MOE_INDIV_PRINT(
-        "[INDIV_LOAD_S3_DONE] C%u slot=%u eid=%u block=%u dma=%u "
-        "bytes=%u rc=%u\r\n",
-        snrt_cluster_idx(), MOE_DYN_CTRL_SLOT_ID(cfg->ctrl), cfg->expert_id,
-        n, MOE_DYN_DMA_XDMA,
-        st->indiv_down_B_block_stride, BINGO_RET_SUCC);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_LOAD_DOWN_END);
-    MOE_PROFILE_COMMIT(
-        (void *)blk, cfg, profile, MOE_PROFILE_STAGE_LOAD_S3,
-        MOE_PROFILE_RESOURCE_XDMA, n,
-        2u * st->indiv_down_B_block_stride, 0u, BINGO_RET_SUCC);
 }
 
 __attribute__((always_inline)) static inline void
@@ -97,20 +67,13 @@ __moe_transfer_s3_block_both(
     uint32_t n,
     uint64_t down_src)
 {
-    MOE_PROFILE_BEGIN(profile);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_LOAD_DOWN_START);
     uint64_t dst0 = 0u;
     uint64_t src0 = 0u;
     uint64_t dst1 = 0u;
     uint64_t src1 = 0u;
     __moe_dyn_s3_pair_addresses(
         st, down_src, n, &dst0, &src0, &dst1, &src1);
-    MOE_PROFILE_RESOURCE_BEGIN(profile);
-    int32_t xdma_task = __moe_start_short_weight_pair(
-        dst0, src0, dst1, src1, st->indiv_down_B_block_stride, n,
-        cfg->ntokens <= 2u && MOE_DYN_CTRL_SHAPE_S1(cfg->ctrl) == 2u &&
-        MOE_DYN_CTRL_SHAPE_S3(cfg->ctrl) == 2u &&
-        MOE_DYN_VD_VALID(cfg->dma_slot_vd, MOE_DYN_DMA_SLOT_S2_PREFETCH) == 0u);
+    int32_t xdma_task = __moe_dyn_start_both_2d_preloaded_xdma(dst0, src0, st->indiv_down_B_block_stride);
     if (n + 1u < st->s3_block_count) {
         __moe_dyn_prepare_s3_xdma_address(
             st, down_src, MOE_DYN_DMA_BOTH, n + 1u);
@@ -118,18 +81,6 @@ __moe_transfer_s3_block_both(
         __moe_prepare_after_s3_dma(blk, cfg, st);
     }
     __moe_dyn_wait_both_2d(xdma_task);
-    MOE_PROFILE_RESOURCE_END(profile);
-    MOE_INDIV_PRINT(
-        "[INDIV_LOAD_S3_DONE] C%u slot=%u eid=%u block=%u dma=%u "
-        "bytes=%u rc=%u\r\n",
-        snrt_cluster_idx(), MOE_DYN_CTRL_SLOT_ID(cfg->ctrl), cfg->expert_id,
-        n, MOE_DYN_DMA_BOTH,
-        st->indiv_down_B_block_stride, BINGO_RET_SUCC);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_LOAD_DOWN_END);
-    MOE_PROFILE_COMMIT(
-        (void *)blk, cfg, profile, MOE_PROFILE_STAGE_LOAD_S3,
-        MOE_PROFILE_RESOURCE_DMA_BOTH, n,
-        2u * st->indiv_down_B_block_stride, 0u, BINGO_RET_SUCC);
 }
 
 __attribute__((always_inline)) static inline void
@@ -189,13 +140,7 @@ __moe_run_s3_block(
     uint32_t s4_csr_layout)
 {
     const __snax_bingo_moe_dyn_s3_call_args_t *call = &cfg->s3_call[n];
-    MOE_PROFILE_BEGIN(profile);
     if (call->valid == 0u) {
-        MOE_PROFILE_COMMIT(
-            (void *)blk, cfg, profile, MOE_PROFILE_STAGE_COMPUTE_S3,
-            MOE_PROFILE_RESOURCE_NONE, n, 0u,
-            MOE_PROFILE_FLAG_SKIPPED | MOE_PROFILE_FLAG_CTRL_SKIP,
-            BINGO_RET_SUCC);
         return;
     }
 
@@ -204,14 +149,10 @@ __moe_run_s3_block(
         __moe_configure_s3_block0(blk, cfg, st, s4_csr_layout);
     }
 
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_COMPUTE_DOWN_START);
-    MOE_PROFILE_RESOURCE_BEGIN(profile);
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_RUN_START);
     moe_start_dual_vc_and_streamer();
 
     if (n + 1u < st->s3_block_count) {
         uint32_t next_block = n + 1u;
-        BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_START);
         csrw_ss(BASE_PTR_READER_1_LOW,
             __moe_bank_down_weight_block_addr(
                 st->l1_b_down_addr, next_block,
@@ -228,25 +169,11 @@ __moe_run_s3_block(
             __moe_bank_mode1_output_addr(
                 __moe_dyn_output_base(cfg, st) + 64u, 0u, next_block,
                 st->indiv_down_N_per_block, st->s3_block_count));
-        BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_END);
     } else {
         (void)__moe_prepare_s4_csr(blk, cfg, st, s4_csr_layout);
     }
 
     moe_wait_dual_vc_and_streamer();
-    MOE_PROFILE_CAPTURE_VC_COUNTER(profile);
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_RUN_END);
-    MOE_PROFILE_RESOURCE_END(profile);
-    MOE_INDIV_PRINT(
-        "[INDIV_S3_DONE] C%u slot=%u eid=%u block=%u shape=%u N=%u "
-        "rc=%u\r\n",
-        snrt_cluster_idx(), MOE_DYN_CTRL_SLOT_ID(cfg->ctrl), cfg->expert_id,
-        n, call->array_shape, call->N, BINGO_RET_SUCC);
-    BINGO_TRACE_MARKER(BINGO_TRACE_DEV_MOE_COMPUTE_DOWN_END);
-    MOE_PROFILE_COMMIT(
-        (void *)blk, cfg, profile, MOE_PROFILE_STAGE_COMPUTE_S3,
-        MOE_PROFILE_RESOURCE_VERSACORE, n,
-        MOE_PROFILE_RESOURCE_UNITS(profile), 0u, BINGO_RET_SUCC);
 }
 
 __attribute__((always_inline)) static inline void
@@ -314,7 +241,6 @@ __moe_load_s3_both(
 
 SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_load_s3_stage(void *arg)
 {
-    MOE_PROFILE_BEGIN(stage_profile);
     const __snax_bingo_kernel_moe_dynamic_expert_block_args_t *blk =
         (const __snax_bingo_kernel_moe_dynamic_expert_block_args_t *)arg;
     const __snax_bingo_moe_dynamic_expert_static_args_t *st =
@@ -327,11 +253,6 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_load_s3_stage(void *arg
     if (!__moe_dyn_slot_active_this_round(cfg, st) ||
         MOE_DYN_CTRL_SKIP_S3(ctrl) != 0u ||
         cfg->s3_call[0].valid == 0u) {
-        MOE_PROFILE_COMMIT(
-            arg, cfg, stage_profile, MOE_PROFILE_STAGE_LOAD_S3,
-            MOE_PROFILE_RESOURCE_NONE, 0u, 0u,
-            MOE_PROFILE_FLAG_SKIPPED | MOE_PROFILE_FLAG_CTRL_SKIP,
-            BINGO_RET_SUCC);
         return BINGO_RET_SUCC;
     }
 
@@ -347,7 +268,6 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_load_s3_stage(void *arg
         cfg->dma_slot_eids, MOE_DYN_DMA_SLOT_S3);
     uint64_t down_src = st->indiv_down_B_l3 +
         (uint64_t)weight_eid * st->indiv_down_B_expert_stride;
-    MOE_PROFILE_RESOURCE_BEGIN(stage_profile);
     if (dma_binding == MOE_DYN_DMA_BOTH) {
         __moe_load_s3_both(blk, cfg, st, down_src, s1, sync);
     } else if (dma_binding == MOE_DYN_DMA_XDMA) {
@@ -355,17 +275,11 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_load_s3_stage(void *arg
     } else {
         __moe_load_s3_idma(blk, cfg, st, down_src, s1, sync);
     }
-    MOE_PROFILE_RESOURCE_END(stage_profile);
-    MOE_PROFILE_COMMIT(
-        arg, cfg, stage_profile, MOE_PROFILE_STAGE_LOAD_S3,
-        __moe_profile_dma_resource(dma_binding), 0u,
-        2u * block_count * block_bytes, 0u, BINGO_RET_SUCC);
     return BINGO_RET_SUCC;
 }
 
 SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_config_s3_block0(void *arg)
 {
-    MOE_PROFILE_BEGIN(profile);
     const __snax_bingo_kernel_moe_dynamic_expert_block_args_t *blk =
         (const __snax_bingo_kernel_moe_dynamic_expert_block_args_t *)arg;
     const __snax_bingo_moe_dynamic_expert_static_args_t *st =
@@ -377,26 +291,15 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_config_s3_block0(void *
     if (!__moe_dyn_slot_active_this_round(cfg, st) ||
         MOE_DYN_CTRL_SKIP_S3(cfg->ctrl) != 0u ||
         cfg->s3_call[0].valid == 0u) {
-        MOE_PROFILE_COMMIT(
-            arg, cfg, profile, MOE_PROFILE_STAGE_CONFIG_S3,
-            MOE_PROFILE_RESOURCE_NONE, 0u, 0u,
-            MOE_PROFILE_FLAG_SKIPPED | MOE_PROFILE_FLAG_CTRL_SKIP,
-            BINGO_RET_SUCC);
         return BINGO_RET_SUCC;
     }
-    MOE_PROFILE_RESOURCE_BEGIN(profile);
     __moe_initialize_s3_pipeline(
         blk, MOE_S4_CSR_LAYOUT_PHASE_BATCHED);
-    MOE_PROFILE_RESOURCE_END(profile);
-    MOE_PROFILE_COMMIT(
-        arg, cfg, profile, MOE_PROFILE_STAGE_CONFIG_S3,
-        MOE_PROFILE_RESOURCE_NONE, 0u, 0u, 0u, BINGO_RET_SUCC);
     return BINGO_RET_SUCC;
 }
 
 SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_compute_s3_stage(void *arg)
 {
-    MOE_PROFILE_BEGIN(stage_profile);
     const __snax_bingo_kernel_moe_dynamic_expert_block_args_t *blk =
         (const __snax_bingo_kernel_moe_dynamic_expert_block_args_t *)arg;
     const __snax_bingo_moe_dynamic_expert_static_args_t *st =
@@ -409,14 +312,8 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_compute_s3_stage(void *
     if (!__moe_dyn_slot_active_this_round(cfg, st) ||
         MOE_DYN_CTRL_SKIP_S3(ctrl) != 0u ||
         cfg->s3_call[0].valid == 0u) {
-        MOE_PROFILE_COMMIT(
-            arg, cfg, stage_profile, MOE_PROFILE_STAGE_COMPUTE_S3,
-            MOE_PROFILE_RESOURCE_NONE, 0u, 0u,
-            MOE_PROFILE_FLAG_SKIPPED | MOE_PROFILE_FLAG_CTRL_SKIP,
-            BINGO_RET_SUCC);
         return BINGO_RET_SUCC;
     }
-    MOE_PROFILE_RESOURCE_BEGIN(stage_profile);
 
     uint32_t call_checksum = 0u;
     for (uint32_t n = 0u; n < st->s3_block_count; n++) {
@@ -438,9 +335,5 @@ SNAX_LIB_DEFINE uint32_t __snax_bingo_kernel_moe_dyn_opt_compute_s3_stage(void *
             blk, cfg, st, n, 0u, MOE_S4_CSR_LAYOUT_PHASE_BATCHED);
         __moe_pipeline_publish(&sync->compute_done, n + 1u);
     }
-    MOE_PROFILE_RESOURCE_END(stage_profile);
-    MOE_PROFILE_COMMIT(
-        arg, cfg, stage_profile, MOE_PROFILE_STAGE_COMPUTE_S3,
-        MOE_PROFILE_RESOURCE_VERSACORE, 0u, 0u, 0u, BINGO_RET_SUCC);
     return BINGO_RET_SUCC;
 }

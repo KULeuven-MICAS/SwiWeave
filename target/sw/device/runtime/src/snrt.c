@@ -9,7 +9,6 @@
 #include "global_interrupts.c"
 #include "occamy_device.c"
 #include "occamy_memory.c"
-//#include "occamy_start.c"
 #include "hemaia_start.c"
 #include "sync.c"
 #include "sys_dma.c"
@@ -19,7 +18,3 @@
 #include "snrt_l1_alloc.c"
 #include "bingo.c"
 #include "hemaia_cls.c"
-// #include "sw_mailbox.c"
-#include "hw_mailbox.c"
-// SNAX runtime
-#include "snax_xdma_lib.c"

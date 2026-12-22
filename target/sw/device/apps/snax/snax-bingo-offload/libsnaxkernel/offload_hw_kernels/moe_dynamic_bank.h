@@ -222,28 +222,41 @@ static inline uint32_t __moe_bank_weight_block_addr(
 static inline uint32_t __moe_bank_down_weight_block_addr(
     uint32_t ping_base, uint32_t block, uint32_t payload_bytes);
 
+// Host lowering fills block zero even on a skipped S1. Older graphs use
+// bank swapping and may leave a skipped block empty.
+static inline uint32_t __moe_dyn_slot_offset(
+    const __snax_bingo_kernel_moe_dynamic_expert_args_t *cfg,
+    const __snax_bingo_moe_dynamic_expert_static_args_t *st)
+{
+    uint32_t d = cfg->s1_call[0].output_D0_addr;
+    return d > st->l1_d_addr ? d - st->l1_d_addr : 0u;
+}
+
 static inline uint32_t __moe_dyn_input_base(
     const __snax_bingo_kernel_moe_dynamic_expert_args_t *cfg,
     const __snax_bingo_moe_dynamic_expert_static_args_t *st)
 {
-    return (MOE_DYN_CTRL_SLOT_ID(cfg->ctrl) & 1u) != 0u ?
-        st->l1_d_addr : st->l1_a_addr;
+    if (!(MOE_DYN_CTRL_SLOT_ID(cfg->ctrl) & 1u)) return st->l1_a_addr;
+    uint32_t offset = __moe_dyn_slot_offset(cfg, st);
+    return offset ? st->l1_a_addr + offset : st->l1_d_addr;
 }
 
 static inline uint32_t __moe_dyn_intermediate_base(
     const __snax_bingo_kernel_moe_dynamic_expert_args_t *cfg,
     const __snax_bingo_moe_dynamic_expert_static_args_t *st)
 {
-    return (MOE_DYN_CTRL_SLOT_ID(cfg->ctrl) & 1u) != 0u ?
-        st->l1_a_addr : st->l1_d_addr;
+    if (!(MOE_DYN_CTRL_SLOT_ID(cfg->ctrl) & 1u)) return st->l1_d_addr;
+    uint32_t offset = __moe_dyn_slot_offset(cfg, st);
+    return offset ? st->l1_d_addr + offset : st->l1_a_addr;
 }
 
 static inline uint32_t __moe_dyn_output_base(
     const __snax_bingo_kernel_moe_dynamic_expert_args_t *cfg,
     const __snax_bingo_moe_dynamic_expert_static_args_t *st)
 {
-    return (MOE_DYN_CTRL_SLOT_ID(cfg->ctrl) & 1u) != 0u ?
-        st->l1_d_addr : st->l1_down_d_addr;
+    if (!(MOE_DYN_CTRL_SLOT_ID(cfg->ctrl) & 1u)) return st->l1_down_d_addr;
+    uint32_t offset = __moe_dyn_slot_offset(cfg, st);
+    return offset ? st->l1_down_d_addr + offset : st->l1_d_addr;
 }
 
 static inline uint32_t __moe_csr_stage_is_prepared(
@@ -273,7 +286,6 @@ static inline uint32_t __moe_prepare_s2_csr(
     uint32_t token = call->token_start;
     uint32_t n_tiles =
         __moe_dyn_stage_block_n(call->N, st->s1_block_count);
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_START);
     __moe_bank_configure_mode0(
         __moe_bank_a_addr(
             __moe_dyn_input_base(cfg, st), token, st->A_token_bytes),
@@ -287,7 +299,6 @@ static inline uint32_t __moe_prepare_s2_csr(
             st->s1_block_count),
         st->indiv_K1, n_tiles, call->array_shape,
         st->rescale_mult, st->rescale_shift);
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_END);
     __moe_csr_publish_prepared(blk, MOE_CSR_PREPARED_S2);
     return 1u;
 }
@@ -300,7 +311,6 @@ static inline uint32_t __moe_prepare_s3_csr(
     const __snax_bingo_moe_dyn_s3_call_args_t *call = &cfg->s3_call[0];
     if (call->valid == 0u) return 0u;
 
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_START);
     __moe_bank_configure_mode1(
         __moe_dyn_intermediate_base(cfg, st),
         __moe_bank_down_weight_block_addr(
@@ -317,7 +327,6 @@ static inline uint32_t __moe_prepare_s3_csr(
             st->indiv_down_N_per_block, st->s3_block_count),
         st->indiv_down_K1, call->N, call->array_shape,
         st->rescale_mult, st->rescale_shift);
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_END);
     __moe_csr_publish_prepared(blk, MOE_CSR_PREPARED_S3);
     return 1u;
 }
@@ -370,12 +379,10 @@ static inline uint32_t __moe_prepare_s4_csr(
     uint32_t token = call->token_start;
     uint32_t n_tiles =
         __moe_dyn_stage_block_n(call->N, st->s3_block_count);
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_START);
     uint32_t block = s4_csr_layout != MOE_S4_CSR_LAYOUT_SEQUENTIAL ?
         __moe_s4_block_initial_phase(st) : 0u;
     if (s4_csr_layout == MOE_S4_CSR_LAYOUT_PHASE_BATCHED) {
         __moe_configure_s4_phase(cfg, st, token, block);
-        BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_END);
         __moe_csr_publish_prepared(blk, MOE_CSR_PREPARED_S4);
         return 1u;
     }
@@ -398,7 +405,6 @@ static inline uint32_t __moe_prepare_s4_csr(
             st->indiv_down_N_per_block, st->s3_block_count),
         st->indiv_down_K1, n_tiles, call->array_shape,
         st->rescale_mult, st->rescale_shift);
-    BINGO_TRACE_MARKER(BINGO_TRACE_GEMM_FULL_CFG_END);
     __moe_csr_publish_prepared(blk, MOE_CSR_PREPARED_S4);
     return 1u;
 }
