@@ -2,7 +2,9 @@
 
 SwiWeave is a four-cluster SoC for mixture-of-experts (MoE) inference. This
 repository includes the load-aware hardware scheduler, the dual-VersaCore
-SwiGLU datapath, the SoC integration and one self-checking MoE layer.
+SwiGLU datapath and two runnable examples. The [full multi-cluster MoE](target/sw/moe_full/README.md)
+runs a 32-token Bingo graph on INT16 × INT4 hardware. The original four-token
+FP16 × INT4 example checks its combined outputs against a reference.
 
 ## RTL architecture
 
@@ -103,7 +105,7 @@ all 64 values against a [generated reference](target/sw/moe/src/generate.py)
 with an absolute tolerance of `1e-4`. The eight assignments in the UART
 message count routed rows only.
 
-## Run the full SoC simulation
+## Run the four-token self-check
 
 Start a shell in the HeMAiA build image from the
 repository root. The image provides Bender, the RISC-V toolchain, Python
@@ -149,6 +151,18 @@ use `make apps && make check-vlt`. Use `make clean` to remove generated
 application, SoC and simulator files. For Questa, run `make soc-prepare`,
 then `make soc-compile` and `make soc-run` with a licensed installation
 at the same checkout path.
+
+## Full Bingo MoE workload
+
+The original optimized multi-cluster graph is available in [target/sw/moe_full](target/sw/moe_full/README.md). It uses 32 tokens, 64 routed experts, two shared experts and the roundeodo Bingo compiler and kernel library. Its default configuration is INT16 × INT4 (`hemaia_4cluster_singlechip.hjson`). The small FP16 self-check remains the `make simulate` entry point.
+
+```sh
+make full-sw
+make full-apps
+make simulate-full VLT_JOBS=2
+```
+
+For Questa use `make full-prepare`, `make full-compile`, and `make full-run`. Choose `MOE_TOTAL_TOKENS=8` for a smaller full-graph example.
 
 ## IP acknowledgments
 

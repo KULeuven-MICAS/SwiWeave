@@ -7,7 +7,7 @@
 .PHONY: all clean
 
 SW := ..
-HOST := $(SW)/host/runtime
+HOST := runtime
 SHARED := $(SW)/shared/runtime
 PLATFORM := $(SW)/shared/platform/generated
 APP := build/moe_demo
@@ -19,8 +19,8 @@ CFLAGS := -march=rv64gcv -mabi=lp64d -mcmodel=medany -std=gnu99 -O2 \
           -ffreestanding -fno-common -fno-tree-vectorize -ffunction-sections -Ibuild \
           -fdata-sections -Wextra -Werror -I$(HOST) -I$(SHARED) -I$(PLATFORM) \
           $(USER_FLAGS)
-LDFLAGS := -nostdlib -T$(HOST)/host.ld -Wl,--gc-sections -Wl,--no-warn-rwx-segments
-SOURCES := src/main.c $(HOST)/start.S $(SHARED)/uart.c
+LDFLAGS := -nostdlib -T$(SW)/host/runtime/host.ld -Wl,--gc-sections -Wl,--no-warn-rwx-segments
+SOURCES := src/main.c $(HOST)/start.S $(HOST)/uart.c
 HEADERS := build/moe_data.h src/device.h device/swiglu.h $(HOST)/host.h \
            $(wildcard $(SHARED)/*.h $(PLATFORM)/*.h)
 
@@ -32,7 +32,7 @@ build/moe_data.h: src/generate.py
 	mkdir -p $(@D)
 	python3 $< > $@
 
-$(ELF): $(SOURCES) $(HEADERS) $(HOST)/host.ld Makefile
+$(ELF): $(SOURCES) $(HEADERS) $(SW)/host/runtime/host.ld Makefile
 	mkdir -p $(@D)
 	$(CROSS)gcc $(CFLAGS) $(SOURCES) $(OBJS) $(LDFLAGS) -lgcc -o $@
 

@@ -79,7 +79,15 @@ clean:
 
 snax-cluster: .snax_cluster_occamygen_targets_group
 
-.snax_cluster_occamygen_targets_group: $$(CLUSTER_CFG_INPUTS) $(abspath Makefile) $(OCCAMYGEN) $(ROOT)/util/occamygen/occamy.py
+FP16_WIDTH_PATCH = $(ROOT)/util/hemaia/fp16_int4_width.patch
+FP16_FLOAT_ROOT = $(SNITCH_ROOT)/hw/chisel_acc/subprojects/chisel-float
+
+.snax_cluster_occamygen_targets_group: $$(CLUSTER_CFG_INPUTS) $(abspath Makefile) $(OCCAMYGEN) $(ROOT)/util/occamygen/occamy.py $(FP16_WIDTH_PATCH)
+	@if git -C $(FP16_FLOAT_ROOT) apply --unidiff-zero --check $(FP16_WIDTH_PATCH) 2>/dev/null; then \
+		git -C $(FP16_FLOAT_ROOT) apply --unidiff-zero $(FP16_WIDTH_PATCH); \
+	else \
+		git -C $(FP16_FLOAT_ROOT) apply --unidiff-zero --reverse --check $(FP16_WIDTH_PATCH); \
+	fi
 	@echo "[OCCAMYGEN] START Generate SNAX CLUSTERS"
 
 	python3 $(OCCAMYGEN) --cfg $(CFG) --outdir $(TARGET_SRC_DIR)\

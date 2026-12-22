@@ -18,7 +18,7 @@ GEN := shared/platform/generated
 TPL := shared/platform/template
 OCCAMYGEN := $(ROOT)/util/occamygen/occamygen.py
 
-ifneq ($(MAKECMDGOALS),clean)
+ifeq ($(filter clean clean-% check-full-entry,$(MAKECMDGOALS)),)
 SNITCH_ROOT := $(shell $(BENDER) path snitch_cluster)
 CLINT_ROOT := $(shell $(BENDER) path clint)
 IDMA_ROOT := $(shell $(BENDER) path idma)
@@ -83,3 +83,51 @@ clean:
 	rm -f $(GEN)/*.h host/runtime/host.ld
 	rm -f $(TPL)/clint/clint.hjson $(TPL)/soc_ctrl/occamy_soc_reg.hjson \
 	      $(TPL)/quad_periph/occamy_quad_periph_reg.hjson $(TPL)/rv_plic/rv_plic.hjson
+
+# Full Bingo workload: generated addresses, cluster CSRs and a relocated RV32 image.
+FULL_DEVICE_CFG := device/runtime/generated/occamy_defs.h
+FULL_SNAX_MARKER := .full_snax_sw.stamp
+FULL_XDMA_HEADER := device/runtime/snax/xdma/snax_xdma_addr.h
+FULL_APP := offload_bingo_hw_single_chip_multi_cluster_MoE
+FULL_ELF := $(FULL_APP)_snax-bingo-offload.elf
+FULL_NM := $(CVA6_GCC_ROOT)riscv64-unknown-elf-nm
+FULL_FLAGS = -DBINGO_DEBUG_LEVEL=$(DEBUG_LEVEL) -DBINGO_PERF_TRACING
+DEBUG_LEVEL ?= 0
+
+$(FULL_DEVICE_CFG): device/runtime/template/occamy_defs.h.tpl $$(OCCAMYGEN_INPUTS)
+	mkdir -p $(@D)
+	python3 $(OCCAMYGEN) -c $(CFG) --outdir $(@D) --cheader $<
+
+$(FULL_SNAX_MARKER): $$(OCCAMYGEN_INPUTS) Makefile
+	find $(SNITCH_ROOT)/target/snitch_cluster/sw/snax -name streamer_csr_addr_map.h -delete
+	python3 $(OCCAMYGEN) --cfg $(CFG) --snitch $(SNITCH_ROOT) --snitch-sw-only
+	touch $@
+
+$(FULL_XDMA_HEADER): $(FULL_SNAX_MARKER)
+	cp $(SNITCH_ROOT)/target/snitch_cluster/sw/snax/xdma/include/snax-xdma-addr.h $@
+
+.PHONY: full-sw check-full-entry clean-full
+full-sw: platform-headers host/runtime/host.ld $(FULL_DEVICE_CFG) $(FULL_XDMA_HEADER)
+	$(MAKE) -C host/runtime/libbingo gen-lib USER_FLAGS="$(FULL_FLAGS)"
+	$(MAKE) -C moe_full partial-build CFG="$(CFG)" USER_FLAGS="$(FULL_FLAGS)"
+	$(MAKE) -C device all DEVICE_APPS=snax-bingo-offload HOST_APP_TYPE=offload_bingo_hw HOST_APPS=$(FULL_APP) USER_FLAGS="$(FULL_FLAGS)"
+	$(MAKE) -C moe_full finalize-build CFG="$(CFG)" USER_FLAGS="$(FULL_FLAGS)"
+	$(MAKE) check-full-entry
+
+# RV32 code runs in place. Its link address must match the final RV64 image.
+check-full-entry:
+	@host=$$($(FULL_NM) moe_full/build/$(FULL_ELF) | awk '$$3 == "snitch_main" { print $$1 }'); \
+	device=$$($(FULL_NM) device/apps/snax/snax-bingo-offload/build/$(FULL_ELF) | awk '$$3 == "_start" { print $$1 }'); \
+	if [ -z "$$host" ] || [ -z "$$device" ] || [ $$((0x$$host)) -ne $$((0x$$device)) ]; then \
+		echo "Snitch image address mismatch (host 0x$$host, device 0x$$device)" >&2; exit 1; \
+	fi
+
+clean-full:
+	$(MAKE) -C moe_full clean
+	$(MAKE) -C device/apps/snax/snax-bingo-offload clean
+	$(MAKE) -C device/math clean
+	$(MAKE) -C device/runtime clean
+	rm -f device/host_app_list*.tmp device/host_app_origin*.tmp device/dev_app_list*.tmp
+	$(MAKE) -C host/runtime/libbingo clean
+	rm -f tmp/status/$(FULL_APP).status
+	rm -f $(FULL_DEVICE_CFG) $(FULL_SNAX_MARKER) $(FULL_XDMA_HEADER)
