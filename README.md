@@ -150,6 +150,12 @@ application, SoC and simulator files. For Questa, run `make soc-prepare`,
 then `make soc-compile` and `make soc-run` with a licensed installation
 at the same checkout path.
 
+## Run the hardware-dispatched MoE example
+
+After `make deps`, run `make simulate-hw` for the [32-token example](target/sw/moe_hw).
+For Questa, run `make hw-prepare`, `make hw-compile`, then `make hw-run`.
+For eight tokens, add `MOE_TOTAL_TOKENS=8` to `make simulate-hw` or `make hw-prepare`.
+
 ## IP acknowledgments
 
 We gratefully acknowledge **ETH Zürich** and the **University of Bologna**
@@ -165,8 +171,6 @@ available.
 
 The SoC integration derives from
 [HeMAiA](https://github.com/KULeuven-MICAS/HeMAiA/tree/5e809cf2b35dcb324bf7bf84e5e00bca599da77b).
-The scheduler derives from
-[HW_Scheduler](https://github.com/roundeodo/HW_Scheduler/tree/d5ad95ce1a62e3cecc557d292793ab7e4109b29d).
 [SNAX](https://github.com/wenbo-li-ee/snax_cluster/tree/e114fb5540b60f6b8ee04b4c9851df883ec97869)
 generates the VersaCores, streamers and cluster wrappers from the
 [cluster configuration](hw/swiglu/cluster.hjson). The floating-point

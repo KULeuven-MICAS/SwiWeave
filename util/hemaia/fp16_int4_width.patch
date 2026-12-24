@@ -1,0 +1,24 @@
+diff --git a/src/main/resources/fp_mul_int.sv b/src/main/resources/fp_mul_int.sv
+--- a/src/main/resources/fp_mul_int.sv
++++ b/src/main/resources/fp_mul_int.sv
+@@ -12 +12 @@
+-    parameter fpnew_pkg_snax::int_format_e IntFormat_b  = fpnew_pkg_snax::int_format_e'(4),  //int4
++    parameter fpnew_pkg_snax::int_format_e IntFormat_b  = fpnew_pkg_snax::INT4,  //int4
+@@ -19 +19 @@
+-    parameter int unsigned WIDTH_B = fpnew_pkg_snax::fp_width(IntFormat_b),  // do not change
++    parameter int unsigned WIDTH_B = fpnew_pkg_snax::int_width(IntFormat_b),  // do not change
+@@ -136,2 +136 @@
+-  logic effective_subtraction;
+-  logic tentative_sign;
++  localparam logic effective_subtraction = 1'b0;
+@@ -227 +226,2 @@
+-  logic                                 sum_sticky_bits;
++  // FP16 x INT4 fits exactly in the FP32 significand. No product bits are discarded.
++  localparam logic sum_sticky_bits = 1'b0;
+diff --git a/src/main/resources/common_block/int2fp.sv b/src/main/resources/common_block/int2fp.sv
+--- a/src/main/resources/common_block/int2fp.sv
++++ b/src/main/resources/common_block/int2fp.sv
+@@ -21 +21,2 @@
+-  logic unsigned [$clog2(INT_WIDTH):0] leading_zero_count;
++  localparam int unsigned LZC_WIDTH = INT_WIDTH > 1 ? $clog2(INT_WIDTH) : 1;
++  logic unsigned [LZC_WIDTH-1:0] leading_zero_count;

@@ -13,3 +13,6 @@ modelsim.ini
 transcript
 gmon.out
 target/rtl/bootrom/shared/bootrom.ld
+
+/target/sw/.moe_hw_snax_sw.stamp
+/target/sw/**/build/

@@ -18,7 +18,7 @@ GEN := shared/platform/generated
 TPL := shared/platform/template
 OCCAMYGEN := $(ROOT)/util/occamygen/occamygen.py
 
-ifneq ($(MAKECMDGOALS),clean)
+ifeq ($(filter clean clean-%,$(MAKECMDGOALS)),)
 SNITCH_ROOT := $(shell $(BENDER) path snitch_cluster)
 CLINT_ROOT := $(shell $(BENDER) path clint)
 IDMA_ROOT := $(shell $(BENDER) path idma)
@@ -83,3 +83,29 @@ clean:
 	rm -f $(GEN)/*.h host/runtime/host.ld
 	rm -f $(TPL)/clint/clint.hjson $(TPL)/soc_ctrl/occamy_soc_reg.hjson \
 	      $(TPL)/quad_periph/occamy_quad_periph_reg.hjson $(TPL)/rv_plic/rv_plic.hjson
+
+# Bingo workload: generated addresses, cluster CSRs and a relocated RV32 image.
+MOE_HW_DEVICE_CFG := device/runtime/generated/occamy_defs.h
+MOE_HW_SNAX_MARKER := .moe_hw_snax_sw.stamp
+MOE_HW_XDMA_HEADER := device/runtime/snax/xdma/snax_xdma_addr.h
+$(MOE_HW_DEVICE_CFG): device/runtime/template/occamy_defs.h.tpl $$(OCCAMYGEN_INPUTS)
+	mkdir -p $(@D)
+	python3 $(OCCAMYGEN) -c $(CFG) --outdir $(@D) --cheader $<
+
+$(MOE_HW_SNAX_MARKER): $$(OCCAMYGEN_INPUTS) Makefile
+	find $(SNITCH_ROOT)/target/snitch_cluster/sw/snax -name streamer_csr_addr_map.h -delete
+	python3 $(OCCAMYGEN) --cfg $(CFG) --snitch $(SNITCH_ROOT) --snitch-sw-only
+	touch $@
+
+$(MOE_HW_XDMA_HEADER): $(MOE_HW_SNAX_MARKER)
+	cp $(SNITCH_ROOT)/target/snitch_cluster/sw/snax/xdma/include/snax-xdma-addr.h $@
+
+.PHONY: hw-sw clean-hw
+hw-sw: platform-headers host/runtime/host.ld $(MOE_HW_DEVICE_CFG) $(MOE_HW_XDMA_HEADER)
+	$(MAKE) -C moe_hw all
+
+clean-hw:
+	$(MAKE) -C moe_hw clean
+	$(MAKE) -C device/math clean
+	$(MAKE) -C device/runtime clean
+	rm -f $(MOE_HW_DEVICE_CFG) $(MOE_HW_SNAX_MARKER) $(MOE_HW_XDMA_HEADER)

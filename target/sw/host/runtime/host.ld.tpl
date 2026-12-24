@@ -42,6 +42,10 @@ SECTIONS
 
   ASSERT(__bss_end <= __return_pointer$, "Host program overlaps the simulation status word")
 
+  __wide_spm_end = ORIGIN(WIDE_SPM) + LENGTH(WIDE_SPM);
+  .devicebin : { *(.devicebin) } > WIDE_SPM
+  __l3_heap_start = .;
+
   /* Discard sections */
   /DISCARD/ : { *(.riscv.attributes) *(.comment) }
 }

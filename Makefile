@@ -7,6 +7,7 @@ SHELL := /bin/bash
 .PHONY: deps simulate check-vlt
 deps:
 	bender checkout
+	git -C "$$(bender path cva6)" submodule update --init core/cache_subsystem/hpdcache
 	git -C deps/snitch_cluster submodule update --init hw/chisel_acc/subprojects/chisel-float
 
 simulate: soc-vlt
@@ -59,9 +60,42 @@ soc-vlt:
 	$(MAKE) -C target/sim bin/occamy_chip.vlt CFG="$(CFG)"
 
 clean: clean-soc
+	$(MAKE) -C target/sw clean-hw
 
 clean-soc:
 	$(MAKE) -C target/sw clean
 	$(MAKE) -C target/rtl/bootrom clean
 	$(MAKE) -C target/sim clean
 	$(MAKE) -C target/rtl clean
+
+# Bingo dataflow example. The small self-checking example remains the default.
+.PHONY: hw-sw hw-apps hw-prepare hw-compile hw-run simulate-hw
+hw-run simulate-hw: SIM_ARGS ?= +max_cycles=200000000
+hw-sw:
+	$(MAKE) -C target/sw hw-sw CFG="$(CFG)"
+
+hw-apps: hw-sw
+	python3 target/sim/apps/bin2preload.py target/sw/moe_hw/build/moe_hw.bin target/sim/bin/app_chip_0_0
+
+hw-prepare: hw-apps
+	$(MAKE) bootrom rtl CFG="$(CFG)"
+	$(MAKE) -C target/sim testharness/testharness.sv CFG="$(CFG)"
+	$(MAKE) -C target/sim work-vsim/compile.vsim.tcl CFG="$(CFG)"
+
+hw-compile: soc-compile
+
+hw-run:
+	$(MAKE) run-hw SIMULATOR=occamy_chip.vsim SIM_ARGS="$(SIM_ARGS)"
+
+simulate-hw: hw-apps
+	$(MAKE) bootrom rtl CFG="$(CFG)"
+	$(MAKE) -C target/sim bin/occamy_chip.vlt CFG="$(CFG)"
+	$(MAKE) run-hw SIMULATOR=occamy_chip.vlt SIM_ARGS="$(SIM_ARGS)"
+
+.PHONY: run-hw
+run-hw:
+	cd target/sim/bin && rm -f uart_chip_0_0.log && ./$(SIMULATOR) $(SIM_ARGS) | tee simulation.log
+	cat target/sim/bin/uart_chip_0_0.log
+	grep -Fq 'SwiWeave MoE HW done' target/sim/bin/uart_chip_0_0.log
+	grep -Fq 'All chips finished successfully' target/sim/bin/simulation.log
+	! grep -Eq '(%Fatal:|\*\* (Error|Fatal):)' target/sim/bin/simulation.log

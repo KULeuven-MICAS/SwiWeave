@@ -1,0 +1,1721 @@
+# Fanchen Kong <fanchen.kong@kuleuven.be>
+
+import os
+
+import networkx as nx
+
+from bingo_utils import DiGraphWrapper
+from bingo_node import BingoNode
+from bingo_mem_handle import BingoMemAlloc
+DEP_TAG_WIDTH = 4
+
+class BingoDFG(DiGraphWrapper[BingoNode]):
+    """Data Flow Graph (DFG) for Bingo."""
+
+    def __init__(
+        self,
+        num_chiplets: int,
+        num_clusters_per_chiplet: int,
+        num_cores_per_cluster: int,
+        is_host_as_acc: bool,
+        chiplet_ids: list[int] = None,
+    ) -> None:
+        super().__init__()
+        # HW architecture parameters
+        self.num_chiplets = num_chiplets
+        self.num_clusters_per_chiplet = num_clusters_per_chiplet
+        self.num_cores_per_cluster = (
+            num_cores_per_cluster + 1 if is_host_as_acc else num_cores_per_cluster
+        )
+        self.is_host_as_acc = is_host_as_acc
+        assert (
+            num_chiplets == len(chiplet_ids) or chiplet_ids is None
+        ), "Length of chiplet_ids must match num_chiplets"
+        self.chiplet_ids = chiplet_ids if chiplet_ids else list(range(num_chiplets))
+        # Node ID counter
+        # Make sure the node id is starts from 0
+        self.id = -1
+    def bingo_add_node(self, node_obj: BingoNode) -> None:
+        """Add a node to the DFG."""
+
+        # Assign a unique ID to the node
+        self.id += 1
+        node_obj.node_id = self.id
+        # Add the node to the graph and the lookup dictionaries
+        self.add_node(node_obj)
+
+    def bingo_add_edge(
+        self,
+        from_node_obj: BingoNode,
+        to_node_obj: BingoNode,
+    ) -> None:
+        self.add_edge(from_node_obj, to_node_obj)
+
+    def bingo_insert_node_between(
+        self, from_node_obj: BingoNode, to_node_obj: BingoNode, new_node_obj: BingoNode
+    ) -> None:
+        """Insert a new node between two existing nodes in the DFG."""
+        if not self.has_edge(from_node_obj, to_node_obj):
+            raise ValueError(
+                f"No edge exists between {from_node_obj.node_name} and {to_node_obj.node_name}"
+            )
+
+        # Preserve edge attributes (e.g. cond) before removal
+        edge_data = dict(self[from_node_obj][to_node_obj])
+
+        self.bingo_add_node(new_node_obj)
+        self.remove_edge(from_node_obj, to_node_obj)
+
+        # src → new_node: unconditional (dummy nodes must always execute)
+        self.add_edge(from_node_obj, new_node_obj)
+        # new_node → dst: inherit original edge attributes
+        self.add_edge(new_node_obj, to_node_obj, **edge_data)
+
+    def bingo_insert_node_after(
+        self,
+        existing_node_obj: BingoNode,
+        new_node_obj: BingoNode,
+        successors_to_move: list[BingoNode] = None,
+    ) -> None:
+        """Insert a new node after an existing node in the DFG."""
+        if successors_to_move is None:
+            successors_to_move = list(self.successors(existing_node_obj))
+
+        # Preserve edge attributes before removal
+        succ_edge_data = {}
+        for succ in successors_to_move:
+            succ_edge_data[succ] = dict(self[existing_node_obj][succ])
+
+        self.bingo_add_node(new_node_obj)
+
+        for succ in successors_to_move:
+            self.remove_edge(existing_node_obj, succ)
+
+        # existing → new_node: unconditional
+        self.add_edge(existing_node_obj, new_node_obj)
+
+        # new_node → successors: inherit original edge attributes
+        for succ in successors_to_move:
+            self.add_edge(new_node_obj, succ, **succ_edge_data[succ])
+
+    def bingo_transform_dfg_add_entry_node(self) -> None:
+        """Transform the DFG to add one entry node."""
+        # Find all the start nodes (nodes with no predecessors)
+        # We do this BEFORE adding the entry node, otherwise the entry node (which has 0 predecessors initially)
+        # will be included, leading to a self-loop when we connect entry_node -> start_nodes.
+        start_nodes = [node for node in self.node_list if self.in_degree(node) == 0]
+
+        # We will add one entry node at the beginning of the DFG
+        if self.is_host_as_acc:
+            entry_node = BingoNode(
+                assigned_chiplet_id=0,
+                assigned_cluster_id=0,
+                assigned_core_id=self.num_cores_per_cluster - 1,
+                kernel_name="__host_bingo_kernel_entry",
+            )
+        else:
+            entry_node = BingoNode(
+                assigned_chiplet_id=0,
+                assigned_cluster_id=0,
+                assigned_core_id=0,
+                kernel_name="__snax_bingo_kernel_entry",
+            )
+        self.bingo_add_node(entry_node)
+        # Connect the entry node to all start nodes
+        for start_node in start_nodes:
+            self.bingo_add_edge(entry_node, start_node)
+
+    def bingo_transform_dfg_add_exit_nodes(self) -> None:
+        """Transform the DFG to add external nodes."""
+        # Notice here the exit nodes are correlated with the hw architecture
+        # Since we use the host core to do the simd ops,
+        # We configure each cluster to have 2(gemm, dma) + 1(simd) accs
+        # But the host core only fetches the cluster0's simd ready queue
+        # The other clusters' simd ready queue are not used
+        # We need to add num_cluseter*(num_cores_per_cluster-1) [all the normal cores] + 1 [host core] exit nodes for each of the chiplets
+        # We put those nodes at the end of user-specified nodes and put them in serials
+        # first is all the normal cores and then finally the host core
+
+        # We generate exit nodes for each chiplet in parallel
+        for chiplet_id in self.chiplet_ids:
+            # A chiplet is locally done when no successor remains on that same
+            # chiplet; remote successors are completion signals for other chips.
+            local_end_nodes = [
+                node for node in self.node_list
+                if node.assigned_chiplet_id == chiplet_id
+                and not any(
+                    succ.assigned_chiplet_id == chiplet_id
+                    for succ in self.successors(node)
+                )
+            ]
+            current_chiplet_exit_nodes = []
+
+            # 1. Normal cores
+            for cluster_id in range(self.num_clusters_per_chiplet):
+                for core_id in range(self.num_cores_per_cluster):
+                    # Skip the simd core for now
+                    if self.is_host_as_acc and core_id == (
+                        self.num_cores_per_cluster - 1
+                    ):
+                        continue
+                    exit_node = BingoNode(
+                        assigned_chiplet_id=chiplet_id,
+                        assigned_cluster_id=cluster_id,
+                        assigned_core_id=core_id,
+                        kernel_name="__snax_bingo_kernel_exit",
+                    )
+                    self.bingo_add_node(exit_node)
+                    current_chiplet_exit_nodes.append(exit_node)
+
+            # 2. Host core
+            exit_node_host = BingoNode(
+                assigned_chiplet_id=chiplet_id,
+                assigned_cluster_id=0,
+                assigned_core_id=self.num_cores_per_cluster - 1,
+                kernel_name="__host_bingo_kernel_exit",
+            )
+            self.bingo_add_node(exit_node_host)
+            current_chiplet_exit_nodes.append(exit_node_host)
+
+            # 3. Connect end nodes to the first exit node
+            for end_node in local_end_nodes:
+                self.bingo_add_edge(end_node, current_chiplet_exit_nodes[0])
+            # 4. Chain the exit nodes within this chiplet
+            for i in range(1, len(current_chiplet_exit_nodes)):
+                self.bingo_add_edge(
+                    current_chiplet_exit_nodes[i - 1], current_chiplet_exit_nodes[i]
+                )
+
+    def bingo_transform_dfg_add_dummy_set_nodes(self) -> None:
+        """Transform the DFG to add dummy nodes."""
+        # The idea of the dummy set nodes is to solve the problem of this kind
+        #            simd(Cl0)
+        #           /         \
+        #          |           |
+        #          v           v
+        #         dma(Cl0)    gemm(Cl1)
+        # We need the dummy set task
+        #            simd(Cl0)
+        #           /         \\
+        #          |           || <--  notice the double line here, it is a fake edge
+        #          |           ||      since we explicitly create the dummy task with the same type of the simd task
+        #          v           vv      all we need to do is to push the dummy task after the simd task to describe this dependency
+        #         dma(Cl0)    dummy dep set simd task(Cl1)
+        #                      |
+        #                      v
+        #                    gemm(Cl1)
+        for cur_node in self.node_list:
+            # First find all the successors
+            succs_list = [
+                succ
+                for succ in self.successors(cur_node)
+                if not self[cur_node][succ].get("descriptor_sequence", False)
+            ]
+            # For all the remote successors, we insert a dummy set node
+            remote_succ_list = [
+                succ
+                for succ in succs_list
+                if succ.assigned_chiplet_id != cur_node.assigned_chiplet_id
+            ]
+            local_succ_list = [
+                succ
+                for succ in succs_list
+                if succ.assigned_chiplet_id == cur_node.assigned_chiplet_id
+            ]
+            if remote_succ_list:
+                # Group remote successors by assigned_core_id so that each core-group can be
+                # handled independently: a per-core group that covers all other chiplets becomes
+                # a single broadcast dummy_set; otherwise individual dummy_sets are emitted.
+                remote_succs_by_core: dict[int, list[BingoNode]] = {}
+                for remote_succ in remote_succ_list:
+                    remote_succs_by_core.setdefault(
+                        remote_succ.assigned_core_id, []
+                    ).append(remote_succ)
+
+                for core_id, group in remote_succs_by_core.items():
+                    chiplets_in_group = set(s.assigned_chiplet_id for s in group)
+                    if len(chiplets_in_group) == (self.num_chiplets - 1):
+                        # Broadcast: one dummy_set blocks cur_node's core and sets the bit on all chiplets
+                        dummy_set_node = BingoNode(
+                            assigned_chiplet_id=cur_node.assigned_chiplet_id,
+                            assigned_cluster_id=cur_node.assigned_cluster_id,  # must be the same type of the cur_node to block the execution
+                            assigned_core_id=cur_node.assigned_core_id,  # must be the same type of the cur_node to block the execution
+                            kernel_name=None,
+                        )
+                        dummy_set_node.node_type = "dummy"
+                        dummy_set_node.dep_set_enable = True
+                        dummy_set_node.dep_set_list = [group[0].assigned_core_id]
+                        dummy_set_node.dep_set_cluster_id = group[0].assigned_cluster_id
+                        dummy_set_node.dep_set_chiplet_id = group[
+                            0
+                        ].assigned_chiplet_id  # should be fine since it is a broadcast type
+                        dummy_set_node.dep_check_enable = False
+                        dummy_set_node.dep_check_list = []
+                        dummy_set_node.remote_dep_set_all = True
+                        # Add the dummy set node after cur_node for remote successors in this core group
+                        self.bingo_insert_node_after(cur_node, dummy_set_node, group)
+                    else:
+                        # Normal case: one dummy_set per remote successor
+                        for remote_succ in group:
+                            dummy_set_node = BingoNode(
+                                assigned_chiplet_id=cur_node.assigned_chiplet_id,
+                                assigned_cluster_id=cur_node.assigned_cluster_id,  # must be the same type of the cur_node to block the execution
+                                assigned_core_id=cur_node.assigned_core_id,  # must be the same type of the cur_node to block the execution
+                                kernel_name=None,
+                            )
+                            dummy_set_node.node_type = "dummy"
+                            dummy_set_node.dep_set_enable = True
+                            dummy_set_node.dep_set_list = [remote_succ.assigned_core_id]
+                            dummy_set_node.dep_set_cluster_id = (
+                                remote_succ.assigned_cluster_id
+                            )
+                            dummy_set_node.dep_set_chiplet_id = (
+                                remote_succ.assigned_chiplet_id
+                            )
+                            dummy_set_node.dep_check_enable = False
+                            dummy_set_node.dep_check_list = []
+                            dummy_set_node.remote_dep_set_all = False
+                            # Add the dummy set node to the graph
+                            self.bingo_insert_node_between(
+                                cur_node, remote_succ, dummy_set_node
+                            )
+            if len(local_succ_list) > 1:
+                # Now the local multiple successor case
+                # We need local_successors-1 dummy set nodes
+
+                # Prioritize edges where the successor node has the same assigned core as cur_node
+                prioritized_indices = [
+                    i
+                    for i, succ in enumerate(local_succ_list)
+                    if succ.assigned_core_id == cur_node.assigned_core_id
+                ]
+                other_indices = [
+                    i
+                    for i in range(len(local_succ_list))
+                    if i not in prioritized_indices
+                ]
+                # Combine prioritized first, then others
+                ordered_indices = prioritized_indices + other_indices
+
+                # Only need local_successors-1 dummy set nodes
+                for idx in ordered_indices[: len(local_succ_list) - 1]:
+                    succ = local_succ_list[idx]
+                    dummy_set_node = BingoNode(
+                        assigned_chiplet_id=cur_node.assigned_chiplet_id,
+                        assigned_cluster_id=cur_node.assigned_cluster_id,  # must be the same type of the cur_node to block the execution
+                        assigned_core_id=cur_node.assigned_core_id,  # must be the same type of the cur_node to block the execution
+                        kernel_name=None,
+                    )
+                    dummy_set_node.node_type = "dummy"
+                    dummy_set_node.dep_set_enable = True
+                    dummy_set_node.dep_set_list = [succ.assigned_core_id]
+                    dummy_set_node.dep_set_cluster_id = succ.assigned_cluster_id
+                    dummy_set_node.dep_set_chiplet_id = succ.assigned_chiplet_id
+                    dummy_set_node.dep_check_enable = False
+                    dummy_set_node.dep_check_list = []
+                    dummy_set_node.remote_dep_set_all = False
+                    # Add the dummy set node to the graph
+                    self.bingo_insert_node_between(cur_node, succ, dummy_set_node)
+
+    def bingo_transform_dfg_add_dummy_check_nodes(self) -> None:
+        """Transform the DFG to add dummy check nodes.
+
+        Two cases require dummy_check insertion:
+
+        Case 1 (same-core): A node has 2+ predecessors on the SAME core
+        (different clusters). Both write to the same dep_matrix column.
+        Insert dummy_checks to serialize consumption of that column.
+
+        Case 2 (multi-core): A node has predecessors from 2+ DIFFERENT cores.
+        Without dummy_checks, the node's dep_check_code would be a multi-bit
+        mask (e.g., 0b110 for core 1 + core 2). This holds one column set
+        while waiting for the other, creating a deadlock window when combined
+        with the dep_matrix overlap detection and done queue HOL blocking.
+
+        Solution: each dep_check (whether dummy or final normal task) must
+        check exactly ONE core column. For N distinct predecessor cores,
+        insert N-1 dummy_check nodes, each consuming one core's signal.
+        The final normal task checks only the last remaining core.
+        """
+        for cur_node in self.node_list:
+            preds_list = [
+                pred
+                for pred in self.predecessors(cur_node)
+                if not self[pred][cur_node].get("descriptor_sequence", False)
+            ]
+            # Group predecessors by core_id
+            predecessor_core_dict = {}
+            for pred in preds_list:
+                if pred.assigned_core_id not in predecessor_core_dict:
+                    predecessor_core_dict[pred.assigned_core_id] = []
+                predecessor_core_dict[pred.assigned_core_id].append(pred)
+
+            # ---- Case 1: same-core groups with 2+ predecessors ----
+            for core_id, preds in predecessor_core_dict.items():
+                if len(preds) >= 2:
+                    for i in range(len(preds) - 1):
+                        dummy_check_node = BingoNode(
+                            assigned_chiplet_id=cur_node.assigned_chiplet_id,
+                            assigned_cluster_id=cur_node.assigned_cluster_id,
+                            assigned_core_id=cur_node.assigned_core_id,
+                            kernel_name=None,
+                        )
+                        dummy_check_node.node_type = "dummy"
+                        dummy_check_node.dep_check_enable = True
+                        dummy_check_node.dep_check_list = [preds[i].assigned_core_id]
+                        dummy_check_node.dep_set_enable = False
+                        dummy_check_node.dep_set_list = []
+                        dummy_check_node.dep_set_cluster_id = 0
+                        dummy_check_node.dep_set_chiplet_id = 0
+                        dummy_check_node.remote_dep_set_all = False
+                        self.bingo_insert_node_between(
+                            preds[i], cur_node, dummy_check_node
+                        )
+
+            # ---- Case 2: multi-core predecessors ----
+            remaining_preds = [
+                pred
+                for pred in self.predecessors(cur_node)
+                if not self[pred][cur_node].get("descriptor_sequence", False)
+                if not (pred.node_type == "dummy" and pred.dep_check_enable)
+            ]
+            remaining_core_ids = sorted(
+                set(pred.assigned_core_id for pred in remaining_preds)
+            )
+
+            if len(remaining_core_ids) >= 2:
+                cores_to_split = remaining_core_ids[:-1]
+                for split_core in cores_to_split:
+                    core_preds = [
+                        p
+                        for p in self.predecessors(cur_node)
+                        if p.assigned_core_id == split_core
+                        and not self[p][cur_node].get("descriptor_sequence", False)
+                        and not (p.node_type == "dummy" and p.dep_check_enable)
+                    ]
+                    if not core_preds:
+                        continue
+                    pred = core_preds[0]
+                    dummy_check_node = BingoNode(
+                        assigned_chiplet_id=cur_node.assigned_chiplet_id,
+                        assigned_cluster_id=cur_node.assigned_cluster_id,
+                        assigned_core_id=cur_node.assigned_core_id,
+                        kernel_name=None,
+                    )
+                    dummy_check_node.node_type = "dummy"
+                    dummy_check_node.dep_check_enable = True
+                    dummy_check_node.dep_check_list = [split_core]
+                    dummy_check_node.dep_set_enable = False
+                    dummy_check_node.dep_set_list = []
+                    dummy_check_node.dep_set_cluster_id = 0
+                    dummy_check_node.dep_set_chiplet_id = 0
+                    dummy_check_node.remote_dep_set_all = False
+                    self.bingo_insert_node_between(pred, cur_node, dummy_check_node)
+
+    def bingo_transform_add_resource_sequencing_edges(self) -> int:
+        """Add edges between consecutive tasks on one physical resource.
+
+        Ensures deterministic execution order for tasks sharing one
+        ``(chiplet, cluster, core)`` resource, even when no explicit data
+        dependency exists between them. Without these edges, the HW scheduler
+        could dispatch same-resource
+        tasks in any topological order, leading to non-deterministic
+        behavior and harder-to-debug timing.
+
+        Algorithm:
+          1. Topologically sort all nodes (respects existing dependencies).
+          2. Group by (chiplet_id, cluster_id, core_id).
+          3. Within each group, add an edge from node[i] to node[i+1]
+             if no path already connects them (avoids redundant edges).
+
+        Must be called after entry/exit/conditional transforms and before
+        dummy-set insertion.  The consecutive-resource relation is retained
+        even when an existing DFG path already orders the two nodes, because
+        dummy-set insertion must place all producer side effects before the
+        next task queued on that resource.
+
+        Returns:
+            Number of sequencing edges added.
+        """
+        from collections import defaultdict
+
+        topo_order = list(nx.topological_sort(self))
+
+        # Group nodes by their (chiplet, cluster, core) assignment
+        resource_groups: dict[tuple, list[BingoNode]] = defaultdict(list)
+        for node in topo_order:
+            key = (
+                node.assigned_chiplet_id,
+                node.assigned_cluster_id,
+                node.assigned_core_id,
+            )
+            resource_groups[key].append(node)
+
+        resource_successors = {}
+        edges_added = 0
+        for (chip, cl, core), nodes in resource_groups.items():
+            # nodes are already in topological order
+            for i in range(len(nodes) - 1):
+                prev_node = nodes[i]
+                next_node = nodes[i + 1]
+                resource_successors[prev_node] = next_node
+                # Skip if an edge (direct or transitive path) already exists
+                if not self.has_edge(prev_node, next_node) and not nx.has_path(
+                    self, prev_node, next_node
+                ):
+                    self.add_edge(
+                        prev_node, next_node, resource_sequence=True
+                    )
+                    edges_added += 1
+
+        self._resource_sequence_successors = resource_successors
+
+        return edges_added
+
+    def bingo_compact_routed_dependencies(self):
+        """Lower redundant routed completions after fixing the physical FIFO order."""
+        routed = {
+            n for n in self.nodes
+            if n.node_type == "normal" and n.assigned_cluster_id in (2, 3)
+            and n.assigned_core_id in (0, 1)
+            and (n.kernel_name or "").startswith("__snax_bingo_kernel_moe_dyn_opt_")
+        }
+        if not routed:
+            return {}
+
+        # One Snitch hart runs each kernel to return before dequeuing another.
+        # A descriptor-only constraint across harts does not imply completion.
+        queues = {}
+        for node in nx.topological_sort(self):
+            if node in routed:
+                key = (node.assigned_chiplet_id, node.assigned_cluster_id,
+                       node.assigned_core_id)
+                queues.setdefault(key, []).append(node)
+        fifo = {(a, b) for q in queues.values() for a, b in zip(q, q[1:])}
+        hard = {(a, b) for a, b, data in self.edges(data=True)
+                if a in routed and b in routed and not data.get("descriptor_sequence")}
+        before = nx.DiGraph()
+        before.add_nodes_from(routed)
+        before.add_edges_from(hard | fifo)
+        minimal = nx.transitive_reduction(before)
+        lower = set()
+        for a, b in hard:
+            if (a.assigned_chiplet_id != b.assigned_chiplet_id or
+                    a.assigned_cluster_id != b.assigned_cluster_id):
+                continue
+            if a.assigned_core_id == b.assigned_core_id or not minimal.has_edge(a, b):
+                lower.add((a, b))
+
+        # Keep every original edge for descriptor ordering. Reconstruct the
+        # completion graph using only actual synchronization and FIFO edges.
+        after = nx.DiGraph()
+        after.add_nodes_from(routed)
+        after.add_edges_from((hard - lower) | fifo)
+        for node in routed:
+            if nx.descendants(before, node) != nx.descendants(after, node):
+                raise ValueError(f"Lost routed dependency at node {node.node_id}")
+        for a, b in lower:
+            self[a][b]["descriptor_sequence"] = True
+        same = sum(a.assigned_core_id == b.assigned_core_id for a, b in lower)
+        return queues
+
+    def bingo_transform_chain_dummy_sets_before_resource_successors(self) -> int:
+        """Keep each producer's dummy sets ahead of its next resource task.
+
+        Dummy-set descriptors execute on the producer's physical resource and
+        carry fan-out dependency notifications.  If an unrelated task on that
+        resource is emitted between the producer and one of its dummy sets, a
+        blocked unrelated task can prevent the notification forever.  The HW
+        waiting/checkout queues are FIFO, so descriptor order is observable
+        behavior here, not merely a topological-sort preference.
+
+        Chain all direct dummy-set successors deterministically, then order the
+        last one before the producer's next pre-transform resource task.  This
+        adds ordering constraints only; dummy descriptors remain no-check
+        tasks and keep their original dependency-set targets.
+        """
+        resource_successors = getattr(
+            self, "_resource_sequence_successors", {}
+        )
+        edges_added = 0
+
+        for producer in list(self.nodes):
+            dummy_sets = [
+                succ
+                for succ in self.successors(producer)
+                if succ.node_type == "dummy"
+                and succ.dep_set_enable
+                and not succ.dep_check_enable
+                and (
+                    succ.assigned_chiplet_id,
+                    succ.assigned_cluster_id,
+                    succ.assigned_core_id,
+                )
+                == (
+                    producer.assigned_chiplet_id,
+                    producer.assigned_cluster_id,
+                    producer.assigned_core_id,
+                )
+            ]
+            if not dummy_sets:
+                continue
+
+            dummy_sets.sort(
+                key=lambda node: (
+                    node.dep_set_chiplet_id,
+                    node.dep_set_cluster_id,
+                    tuple(node.dep_set_list),
+                    node.node_id,
+                )
+            )
+
+            for first, second in zip(dummy_sets, dummy_sets[1:]):
+                if not nx.has_path(self, first, second):
+                    self.add_edge(first, second, descriptor_sequence=True)
+                    edges_added += 1
+
+            next_resource_task = resource_successors.get(producer)
+            last_dummy = dummy_sets[-1]
+            if (
+                next_resource_task is not None
+                and next_resource_task is not last_dummy
+                and not nx.has_path(self, last_dummy, next_resource_task)
+            ):
+                self.add_edge(
+                    last_dummy,
+                    next_resource_task,
+                    descriptor_sequence=True,
+                )
+                edges_added += 1
+
+        return edges_added
+
+    def bingo_transform_dfg_allocate_dep_tags(self, tag_width: int) -> None:
+        """Assign one identity tag to every final dependency set/check pair."""
+        max_tags = 1 << tag_width
+        descriptor_order = [
+            node
+            for chiplet_id in self.chiplet_ids
+            for node in self._resource_balanced_topological_sort(chiplet_id)
+        ]
+        position = {node: index for index, node in enumerate(descriptor_order)}
+
+        cells = {}
+        set_edge_count = {}
+        check_edge_count = {}
+        for producer, consumer, edge_data in self.edges(data=True):
+            if edge_data.get("descriptor_sequence", False):
+                continue
+            if not (producer.dep_set_enable and consumer.dep_check_enable):
+                continue
+            producer_core = producer.assigned_core_id
+            consumer_core = consumer.assigned_core_id
+            if (
+                producer_core not in consumer.dep_check_list
+                or consumer_core not in producer.dep_set_list
+            ):
+                continue
+            key = (
+                consumer.assigned_chiplet_id,
+                consumer.assigned_cluster_id,
+                consumer_core,
+                producer_core,
+            )
+            cells.setdefault(key, []).append((producer, consumer))
+            set_edge_count[producer] = set_edge_count.get(producer, 0) + 1
+            check_edge_count[consumer] = check_edge_count.get(consumer, 0) + 1
+
+        multi_endpoint_nodes = [
+            node.node_name
+            for counts in (set_edge_count, check_edge_count)
+            for node, count in counts.items()
+            if count > 1
+        ]
+        if multi_endpoint_nodes:
+            raise NotImplementedError(
+                "dependency tag allocation requires one final edge per set/check: "
+                + ", ".join(multi_endpoint_nodes)
+            )
+
+        happens_before = nx.DiGraph()
+        happens_before.add_nodes_from(self.nodes())
+        happens_before.add_edges_from(self.edges())
+        nodes_by_resource = {}
+        # Tag reuse must follow the order actually pushed into each physical
+        # resource queue. A different valid topological order can reverse an
+        # otherwise unordered set and clear, collapsing two sets into one
+        # scoreboard presence bit.
+        for node in descriptor_order:
+            resource = (
+                node.assigned_chiplet_id,
+                node.assigned_cluster_id,
+                node.assigned_core_id,
+            )
+            nodes_by_resource.setdefault(resource, []).append(node)
+        for sequence in nodes_by_resource.values():
+            for first, second in zip(sequence, sequence[1:]):
+                happens_before.add_edge(first, second)
+
+        for key, edges in cells.items():
+            edges.sort(key=lambda edge: (position[edge[0]], position[edge[1]]))
+            edge_count = len(edges)
+            reachable = [
+                nx.descendants(happens_before, consumer)
+                for _, consumer in edges
+            ]
+
+            matching_graph = nx.Graph()
+            left_nodes = [("L", index) for index in range(edge_count)]
+            for index in range(edge_count):
+                matching_graph.add_node(("L", index))
+                matching_graph.add_node(("R", index))
+            for first in range(edge_count):
+                for second in range(edge_count):
+                    if first == second:
+                        continue
+                    second_producer = edges[second][0]
+                    if (
+                        second_producer is edges[first][1]
+                        or second_producer in reachable[first]
+                    ):
+                        matching_graph.add_edge(("L", first), ("R", second))
+
+            matching = (
+                nx.algorithms.bipartite.hopcroft_karp_matching(
+                    matching_graph, top_nodes=left_nodes
+                )
+                if matching_graph.number_of_edges()
+                else {}
+            )
+            successor = {}
+            has_predecessor = set()
+            for node, match in matching.items():
+                if node[0] == "L":
+                    successor[node[1]] = match[1]
+                    has_predecessor.add(match[1])
+
+            tag_by_edge = {}
+            tag_count = 0
+            for edge_index in range(edge_count):
+                if edge_index in has_predecessor:
+                    continue
+                current = edge_index
+                while True:
+                    tag_by_edge[current] = tag_count
+                    if current not in successor:
+                        break
+                    current = successor[current]
+                tag_count += 1
+
+            if tag_count > max_tags:
+                raise ValueError(
+                    f"dependency cell {key} needs {tag_count} tags, "
+                    f"but hardware provides {max_tags}"
+                )
+            for edge_index, (producer, consumer) in enumerate(edges):
+                producer.dep_set_tag = tag_by_edge[edge_index]
+                consumer.dep_check_tag = tag_by_edge[edge_index]
+
+    def bingo_assign_normal_node_dep_check_info(self) -> None:
+        """Assign the dep check info for normal and gating nodes."""
+        # Iterate over all nodes in the graph
+        for cur_node in self.node_list:
+            if cur_node.node_type in ("normal", "gating"):
+                # Find predecessors
+                # And not dummy check
+                preds = [
+                    pred
+                    for pred in self.predecessors(cur_node)
+                    if not self[pred][cur_node].get("descriptor_sequence", False)
+                    if not (pred.node_type == "dummy" and pred.dep_check_enable)
+                ]
+                # If there are local predecessors, assign dep_check info
+                if preds:
+                    cur_node.dep_check_enable = True
+                    cur_node.dep_check_list = [pred.assigned_core_id for pred in preds]
+                    # Sanity check if there are multiple same core_id
+                    if len(cur_node.dep_check_list) != len(
+                        set(cur_node.dep_check_list)
+                    ):
+                        print(
+                            f"Warning: Multiple local predecessors with the same core_id for node {cur_node.node_id}. This is not expected, go back to DFG transformation stage!"
+                        )
+                else:
+                    # If no local predecessors, disable dep_check
+                    cur_node.dep_check_enable = False
+                    cur_node.dep_check_list = []
+
+    def bingo_assign_normal_node_dep_set_info(self) -> None:
+        """Assign the dep set info for normal and gating nodes."""
+        # Iterate over all nodes in the graph
+        for cur_node in self.node_list:
+            if cur_node.node_type in ("normal", "gating"):
+                # Find succs
+                # And not dummy set
+                succs = [
+                    succ
+                    for succ in self.successors(cur_node)
+                    if not self[cur_node][succ].get("descriptor_sequence", False)
+                    if not (succ.node_type == "dummy" and succ.dep_set_enable)
+                ]
+                if len(succs) > 1:
+                    print(
+                        f"Warning: More than one local successor for node {cur_node.node_id}. This is not expected, go back to DFG transformation stage!"
+                    )
+                elif len(succs) == 1:
+                    cur_node.dep_set_enable = True
+                    cur_node.dep_set_list = [succ.assigned_core_id for succ in succs]
+                    cur_node.remote_dep_set_all = False
+                    cur_node.dep_set_chiplet_id = succs[0].assigned_chiplet_id
+                    cur_node.dep_set_cluster_id = succs[0].assigned_cluster_id
+                else:
+                    cur_node.dep_set_enable = False
+                    cur_node.dep_set_list = []
+                    cur_node.remote_dep_set_all = False
+                    cur_node.dep_set_cluster_id = 0
+                    cur_node.dep_set_chiplet_id = 0
+
+    # ----------------------------------------------------------------
+    # Node Packing / Unpacking
+    # ----------------------------------------------------------------
+    def bingo_pack_node(self, node: BingoNode) -> int:
+        """Pack the normal node into a 64-bit integer."""
+        import math
+
+        def get_idx_width(n):
+            return math.ceil(math.log2(n)) if n > 1 else 1
+
+        # Parameters
+        chip_id_width = 8
+        task_id_width = 12
+        # Use the class members for dimensions
+        num_clusters = self.num_clusters_per_chiplet
+        num_cores = self.num_cores_per_cluster
+
+        cluster_id_width = get_idx_width(num_clusters)
+        core_id_width = get_idx_width(num_cores)
+
+        # Initialize the packed value
+        packed_val = 0
+        current_shift = 0
+
+        # 1. cond_exec_invert (1 bit) — DARTS Tier 1
+        packed_val |= int(node.cond_exec_invert) << current_shift
+        current_shift += 1
+
+        # 2. cond_exec_group_id (5 bits) — DARTS Tier 1
+        packed_val |= node.cond_exec_group_id << current_shift
+        current_shift += 5
+
+        # 3. cond_exec_en (1 bit) — DARTS Tier 1
+        packed_val |= int(node.cond_exec_en) << current_shift
+        current_shift += 1
+
+        # 4. task_type (2 bits) — expanded from 1 bit
+        # 00: Normal, 01: Dummy, 10: Gating
+        task_type_map = {"normal": 0, "dummy": 1, "gating": 2}
+        task_type_val = task_type_map.get(node.node_type, 0)
+        packed_val |= task_type_val << current_shift
+        current_shift += 2
+
+        # 2. task_id (12 bits)
+        packed_val |= node.node_id << current_shift
+        current_shift += task_id_width
+
+        # 3. assigned_chiplet_id (8 bits)
+        packed_val |= node.assigned_chiplet_id << current_shift
+        current_shift += chip_id_width
+
+        # 4. assigned_cluster_id (cluster_id_width bits)
+        packed_val |= node.assigned_cluster_id << current_shift
+        current_shift += cluster_id_width
+
+        # 5. assigned_core_id (core_id_width bits)
+        packed_val |= node.assigned_core_id << current_shift
+        current_shift += core_id_width
+
+        # 6. dep_check_info
+
+        # dep_check_en (1 bit)
+        dep_check_en_val = 1 if node.dep_check_enable else 0
+        packed_val |= dep_check_en_val << current_shift
+        current_shift += 1
+
+        # dep_check_code (num_cores bits)
+        dep_check_code_val = 0
+        for core_id in node.dep_check_list:
+            dep_check_code_val |= 1 << core_id
+        packed_val |= dep_check_code_val << current_shift
+        current_shift += num_cores
+
+        # dep_check_tag (must match bingo_hw_manager DepTagWidth)
+        packed_val |= node.dep_check_tag << current_shift
+        current_shift += DEP_TAG_WIDTH
+
+        # 7. dep_set_info
+
+        # dep_set_en (1 bit)
+        dep_set_en_val = 1 if node.dep_set_enable else 0
+        packed_val |= dep_set_en_val << current_shift
+        current_shift += 1
+
+        # dep_set_all_chiplet (1 bit)
+        dep_set_all_val = 1 if node.remote_dep_set_all else 0
+        packed_val |= dep_set_all_val << current_shift
+        current_shift += 1
+
+        # dep_set_chiplet_id (8 bits)
+        packed_val |= node.dep_set_chiplet_id << current_shift
+        current_shift += chip_id_width
+
+        # dep_set_cluster_id (cluster_id_width bits)
+        packed_val |= node.dep_set_cluster_id << current_shift
+        current_shift += cluster_id_width
+
+        # dep_set_code (num_cores bits)
+        dep_set_code_val = 0
+        for core_id in node.dep_set_list:
+            dep_set_code_val |= 1 << core_id
+        packed_val |= dep_set_code_val << current_shift
+        current_shift += num_cores
+
+        # dep_set_tag (must match bingo_hw_manager DepTagWidth)
+        packed_val |= node.dep_set_tag << current_shift
+        current_shift += DEP_TAG_WIDTH
+
+        # Check if we exceeded 64 bits
+        if current_shift > 64:
+            raise ValueError(
+                f"Packed task descriptor exceeds 64 bits: {current_shift} bits used."
+            )
+
+        return packed_val
+
+    def bingo_unpack_node(self, packed_val: int) -> dict:
+        """Unpack the 64-bit integer into node fields."""
+        import math
+
+        def get_idx_width(n):
+            return math.ceil(math.log2(n)) if n > 1 else 1
+
+        # Parameters
+        chip_id_width = 8
+        task_id_width = 12
+        num_clusters = self.num_clusters_per_chiplet
+        num_cores = self.num_cores_per_cluster
+
+        cluster_id_width = get_idx_width(num_clusters)
+        core_id_width = get_idx_width(num_cores)
+
+        current_shift = 0
+        fields = {}
+
+        # 1. cond_exec_invert (1 bit) — DARTS Tier 1
+        fields["cond_exec_invert"] = (packed_val >> current_shift) & 0x1
+        current_shift += 1
+
+        # 2. cond_exec_group_id (5 bits) — DARTS Tier 1
+        fields["cond_exec_group_id"] = (packed_val >> current_shift) & 0x1F
+        current_shift += 5
+
+        # 3. cond_exec_en (1 bit) — DARTS Tier 1
+        fields["cond_exec_en"] = (packed_val >> current_shift) & 0x1
+        current_shift += 1
+
+        # 4. task_type (2 bits) — 00=normal, 01=dummy, 10=gating
+        fields["task_type"] = (packed_val >> current_shift) & 0x3
+        current_shift += 2
+
+        # 2. task_id (12 bits)
+        fields["task_id"] = (packed_val >> current_shift) & ((1 << task_id_width) - 1)
+        current_shift += task_id_width
+
+        # 3. assigned_chiplet_id (8 bits)
+        fields["assigned_chiplet_id"] = (packed_val >> current_shift) & (
+            (1 << chip_id_width) - 1
+        )
+        current_shift += chip_id_width
+
+        # 4. assigned_cluster_id
+        fields["assigned_cluster_id"] = (packed_val >> current_shift) & (
+            (1 << cluster_id_width) - 1
+        )
+        current_shift += cluster_id_width
+
+        # 5. assigned_core_id
+        fields["assigned_core_id"] = (packed_val >> current_shift) & (
+            (1 << core_id_width) - 1
+        )
+        current_shift += core_id_width
+
+        # 6. dep_check_info
+        fields["dep_check_en"] = (packed_val >> current_shift) & 0x1
+        current_shift += 1
+
+        fields["dep_check_code"] = (packed_val >> current_shift) & (
+            (1 << num_cores) - 1
+        )
+        current_shift += num_cores
+
+        fields["dep_check_tag"] = (packed_val >> current_shift) & (
+            (1 << DEP_TAG_WIDTH) - 1
+        )
+        current_shift += DEP_TAG_WIDTH
+
+        # 7. dep_set_info
+        fields["dep_set_en"] = (packed_val >> current_shift) & 0x1
+        current_shift += 1
+
+        fields["dep_set_all"] = (packed_val >> current_shift) & 0x1
+        current_shift += 1
+
+        fields["dep_set_chiplet_id"] = (packed_val >> current_shift) & (
+            (1 << chip_id_width) - 1
+        )
+        current_shift += chip_id_width
+
+        fields["dep_set_cluster_id"] = (packed_val >> current_shift) & (
+            (1 << cluster_id_width) - 1
+        )
+        current_shift += cluster_id_width
+
+        fields["dep_set_code"] = (packed_val >> current_shift) & ((1 << num_cores) - 1)
+        current_shift += num_cores
+
+        fields["dep_set_tag"] = (packed_val >> current_shift) & (
+            (1 << DEP_TAG_WIDTH) - 1
+        )
+        current_shift += DEP_TAG_WIDTH
+
+        return fields
+
+    def _resource_balanced_topological_sort(self, chiplet_id: int) -> list:
+        """Return a topological order interleaved by ``(cluster, core)``.
+
+        Bingo routes one global descriptor stream into independent physical
+        resource queues. Interleaving ready nodes prevents a long run for one
+        resource from filling its queue and stalling descriptors for others.
+        """
+        from collections import defaultdict
+
+        local_nodes = {
+            node
+            for node in self.nodes
+            if node.assigned_chiplet_id == chiplet_id
+        }
+        if not local_nodes:
+            return []
+
+        in_degree = {node: 0 for node in local_nodes}
+        for node in local_nodes:
+            for succ in self.successors(node):
+                if succ in local_nodes:
+                    in_degree[succ] += 1
+
+        ready_by_resource = defaultdict(list)
+        for node in local_nodes:
+            if in_degree[node] == 0:
+                key = (node.assigned_cluster_id, node.assigned_core_id)
+                ready_by_resource[key].append(node)
+
+        resources = sorted({
+            (node.assigned_cluster_id, node.assigned_core_id)
+            for node in local_nodes
+        })
+        for nodes in ready_by_resource.values():
+            nodes.sort(key=lambda node: node.node_id)
+
+        result = []
+        last_resource_idx = -1
+        while any(ready_by_resource.values()):
+            chosen_node = None
+            chosen_resource_idx = -1
+            for offset in range(1, len(resources) + 1):
+                resource_idx = (last_resource_idx + offset) % len(resources)
+                resource = resources[resource_idx]
+                if ready_by_resource[resource]:
+                    chosen_node = ready_by_resource[resource].pop(0)
+                    chosen_resource_idx = resource_idx
+                    break
+
+            if chosen_node is None:
+                break
+
+            result.append(chosen_node)
+            last_resource_idx = chosen_resource_idx
+            for succ in self.successors(chosen_node):
+                if succ not in local_nodes:
+                    continue
+                in_degree[succ] -= 1
+                if in_degree[succ] == 0:
+                    key = (succ.assigned_cluster_id, succ.assigned_core_id)
+                    ready_by_resource[key].append(succ)
+                    ready_by_resource[key].sort(key=lambda node: node.node_id)
+
+        if len(result) != len(local_nodes):
+            raise nx.NetworkXUnfeasible("DFG contains a cycle")
+        return result
+
+    def bingo_emit_task_desc_list(self, target_chiplet_id: int = None) -> str:
+        """Emit the task description list in the DFG."""
+        task_description_list = ""
+
+        chiplets_to_process = (
+            [target_chiplet_id] if target_chiplet_id is not None else self.chiplet_ids
+        )
+
+        for chiplet_id in chiplets_to_process:
+            local_nodes = self._resource_balanced_topological_sort(chiplet_id)
+            num_local_nodes = len(local_nodes)
+
+            # Emit num_tasks at the beginning
+            task_description_list += f"uint32_t bingo_hw_scheduler_num_task_desc_chip_{chiplet_id:02x} = {num_local_nodes};\n"
+
+            if num_local_nodes == 0:
+                # Even if size is 0, we allocate 1 element to avoid issues with size 0 allocation if allocator doesn't support it, or just use 0.
+                # Using 1 for safety, similar to original array [1]
+                task_description_list += f"uint64_t* bingo_hw_scheduler_task_desc_list_chip_{chiplet_id:02x} = (uint64_t*)bingo_l3_alloc(0x{chiplet_id:02x}, 1 * sizeof(uint64_t));\n"
+                task_description_list += (
+                    f"bingo_hw_scheduler_task_desc_list_chip_{chiplet_id:02x}[0] = 0;\n"
+                )
+            else:
+                task_description_list += f"uint64_t* bingo_hw_scheduler_task_desc_list_chip_{chiplet_id:02x} = (uint64_t*)bingo_l3_alloc(0x{chiplet_id:02x}, bingo_hw_scheduler_num_task_desc_chip_{chiplet_id:02x} * sizeof(uint64_t));\n"
+                for idx, node in enumerate(local_nodes):
+                    packed_val = self.bingo_pack_node(node)
+                    fields = self.bingo_unpack_node(packed_val)
+
+                    # Create a detailed comment
+                    comment = f"// Node ID {node.node_id}\n"
+                    comment += f"    // Fields: Type={fields['task_type']}, TaskID={fields['task_id']}\n"
+                    comment += f"    //         Assigned: Chiplet={fields['assigned_chiplet_id']:02x}, Cluster={fields['assigned_cluster_id']}, Core={fields['assigned_core_id']}\n"
+                    comment += f"    //         DepCheck: En={fields['dep_check_en']}, Code=0b{fields['dep_check_code']:0{self.num_cores_per_cluster}b}, Tag={fields['dep_check_tag']}\n"
+                    comment += f"    //         DepSet:   En={fields['dep_set_en']}, All={fields['dep_set_all']}, Chiplet={fields['dep_set_chiplet_id']:02x}, Cluster={fields['dep_set_cluster_id']}, Code=0b{fields['dep_set_code']:0{self.num_cores_per_cluster}b}, Tag={fields['dep_set_tag']}"
+
+                    task_description_list += f"bingo_hw_scheduler_task_desc_list_chip_{chiplet_id:02x}[{idx}] = 0x{packed_val:016X}; {comment}\n"
+
+        return task_description_list
+
+    def bingo_emit_task_id_mapping_lists(self, target_chiplet_id: int = None) -> str:
+        """Emit the mapping lists from global task id to dev/host task id."""
+        all_nodes = self.node_list
+        num_nodes = len(all_nodes)
+        # Sort the nodes by node id
+        all_nodes.sort(key=lambda x: x.node_id)
+
+        mapping_str = ""
+        chiplets_to_process = (
+            [target_chiplet_id] if target_chiplet_id is not None else self.chiplet_ids
+        )
+
+        # 1. Emit global_task_id_to_dev_task_id for each chiplet
+        # Also need to emit num_dev_tasks for each chiplet
+        for chiplet_id in chiplets_to_process:
+            mapping_str += f"int32_t* global_task_id_to_dev_task_id_chip_{chiplet_id:02x} = (int32_t*)bingo_l3_alloc(0x{chiplet_id:02x}, {num_nodes} * sizeof(int32_t));\n"
+            dev_task_counter = 0
+
+            for idx, node in enumerate(all_nodes):
+                kernel_name = node.kernel_name
+                # Check if the node is assigned to the current chiplet
+                val = "-1"
+                comment = ""
+                if node.assigned_chiplet_id == chiplet_id:
+                    if kernel_name and kernel_name.startswith("__snax"):
+                        # It is a device task
+                        val = str(dev_task_counter)
+                        comment = f" -> Dev Task {dev_task_counter} ({node.node_name})"
+                        dev_task_counter += 1
+                    else:
+                        comment = f" ({node.node_name})"
+
+                mapping_str += f"global_task_id_to_dev_task_id_chip_{chiplet_id:02x}[{idx}] = {val}; // Node ID {node.node_id}{comment}\n"
+
+            mapping_str += (
+                f"uint32_t num_dev_tasks_chip_{chiplet_id:02x} = {dev_task_counter};\n"
+            )
+
+        # 2. Emit global_task_id_to_host_task_id
+        for chiplet_id in chiplets_to_process:
+            mapping_str += f"int32_t* global_task_id_to_host_task_id_chip_{chiplet_id:02x} = (int32_t*)bingo_l3_alloc(0x{chiplet_id:02x}, {num_nodes} * sizeof(int32_t));\n"
+            host_task_counter = 0
+            for idx, node in enumerate(all_nodes):
+                kernel_name = node.kernel_name
+                val = "-1"
+                comment = ""
+                if node.assigned_chiplet_id == chiplet_id:
+                    if kernel_name and kernel_name.startswith("__host"):
+                        val = str(host_task_counter)
+                        comment = (
+                            f" -> Host Task {host_task_counter} ({node.node_name})"
+                        )
+                        host_task_counter += 1
+                    else:
+                        comment = f" ({node.node_name})"
+
+                mapping_str += f"global_task_id_to_host_task_id_chip_{chiplet_id:02x}[{idx}] = {val}; // Node ID {node.node_id}{comment}\n"
+
+            mapping_str += f"uint32_t num_host_tasks_chip_{chiplet_id:02x} = {host_task_counter};\n"
+        return mapping_str
+
+    def _collect_memory_handles(self, sorted_nodes):
+        """Collect and sort unique BingoMemAlloc from nodes."""
+        unique_handles = set()
+        for node in sorted_nodes:
+            if node.kernel_args:
+                for attr, value in node.kernel_args.__dict__.items():
+                    if isinstance(value, BingoMemAlloc):
+                        unique_handles.add(value)
+
+        sorted_handles = sorted(list(unique_handles), key=lambda h: h.name)
+        handle_name_map = {h: h.get_c_var_name() for h in sorted_handles}
+        return sorted_handles, handle_name_map
+
+    def _validate_memory_handles(self, sorted_handles):
+        """Validate memory allocation scopes before emitting C allocation calls."""
+        valid_mem_levels = {"L1", "L2", "L3"}
+        valid_chiplet_ids = set(self.chiplet_ids)
+
+        for h in sorted_handles:
+            if h.mem_level not in valid_mem_levels:
+                raise ValueError(
+                    f"Memory handle '{h.name}' uses invalid mem_level "
+                    f"'{h.mem_level}'. Expected one of {sorted(valid_mem_levels)}."
+                )
+
+            if h.size <= 0:
+                raise ValueError(
+                    f"Memory handle '{h.name}' has invalid size {h.size}. "
+                    "Allocation size must be positive."
+                )
+
+            if h.chip_id not in valid_chiplet_ids:
+                raise ValueError(
+                    f"Memory handle '{h.name}' targets chip_id 0x{h.chip_id:02x}, "
+                    f"but this DFG only has chiplet IDs "
+                    f"{[f'0x{cid:02x}' for cid in self.chiplet_ids]}."
+                )
+
+            if h.mem_level == "L1":
+                if h.cluster_id < 0 or h.cluster_id >= self.num_clusters_per_chiplet:
+                    raise ValueError(
+                        f"Memory handle '{h.name}' targets cluster_id "
+                        f"{h.cluster_id}, but chiplet 0x{h.chip_id:02x} has "
+                        f"clusters 0..{self.num_clusters_per_chiplet - 1}."
+                    )
+            elif h.cluster_id != 0:
+                raise ValueError(
+                    f"Memory handle '{h.name}' is allocated in {h.mem_level}, "
+                    f"but has cluster_id {h.cluster_id}. Only L1 allocations "
+                    "use cluster_id; L2/L3 allocation calls use chip_id only."
+                )
+
+    def _validate_kernel_core_assignments(self, sorted_nodes):
+        """Validate that kernel namespace matches the HW scheduler core target."""
+        valid_chiplet_ids = set(self.chiplet_ids)
+        host_core_id = self.num_cores_per_cluster - 1 if self.is_host_as_acc else None
+        num_snax_cores = host_core_id if self.is_host_as_acc else self.num_cores_per_cluster
+        failures = []
+
+        def node_label(node):
+            return (
+                f"Node ID {node.node_id} ('{node.node_name}', "
+                f"kernel={node.kernel_name})"
+            )
+
+        for node in sorted_nodes:
+            if node.assigned_chiplet_id not in valid_chiplet_ids:
+                failures.append(
+                    f"{node_label(node)} targets chiplet 0x{node.assigned_chiplet_id:02x}, "
+                    f"but valid chiplets are {[f'0x{cid:02x}' for cid in self.chiplet_ids]}."
+                )
+
+            if node.assigned_cluster_id < 0 or node.assigned_cluster_id >= self.num_clusters_per_chiplet:
+                failures.append(
+                    f"{node_label(node)} targets cluster {node.assigned_cluster_id}, "
+                    f"but valid clusters are 0..{self.num_clusters_per_chiplet - 1}."
+                )
+
+            if node.assigned_core_id < 0 or node.assigned_core_id >= self.num_cores_per_cluster:
+                failures.append(
+                    f"{node_label(node)} targets core {node.assigned_core_id}, "
+                    f"but valid cores are 0..{self.num_cores_per_cluster - 1}."
+                )
+
+            kernel_name = node.kernel_name or ""
+            if not kernel_name:
+                continue
+
+            if kernel_name.startswith("__host"):
+                if not self.is_host_as_acc:
+                    failures.append(
+                        f"{node_label(node)} is a host kernel, but this DFG was "
+                        "created with is_host_as_acc=False."
+                    )
+                else:
+                    if node.assigned_core_id != host_core_id or node.assigned_cluster_id != 0:
+                        failures.append(
+                            f"{node_label(node)} is a host kernel and must be assigned "
+                            f"to chiplet-local host core cluster 0 core {host_core_id}; "
+                            f"got cluster {node.assigned_cluster_id} core {node.assigned_core_id}."
+                        )
+            elif kernel_name.startswith("__snax"):
+                if node.assigned_core_id >= num_snax_cores:
+                    failures.append(
+                        f"{node_label(node)} is a SNAX/device kernel and must be assigned "
+                        f"to a real cluster core in 0..{num_snax_cores - 1}; "
+                        f"got core {node.assigned_core_id}."
+                    )
+            else:
+                failures.append(
+                    f"{node_label(node)} has an unknown kernel namespace. Kernel names "
+                    "must start with '__host' or '__snax' so the generated host/device "
+                    "task mappings match the HW scheduler routing."
+                )
+
+            if node.kernel_args:
+                struct_name = node.kernel_args.get_struct_name()
+                if kernel_name.startswith("__host") and not struct_name.startswith("__host"):
+                    failures.append(
+                        f"{node_label(node)} uses host kernel namespace but argument "
+                        f"struct '{struct_name}' is not a host argument struct."
+                    )
+                if kernel_name.startswith("__snax") and not struct_name.startswith("__snax"):
+                    failures.append(
+                        f"{node_label(node)} uses SNAX kernel namespace but argument "
+                        f"struct '{struct_name}' is not a SNAX argument struct."
+                    )
+
+        if failures:
+            raise ValueError(
+                "Bingo kernel/core assignment check failed before C generation:\n"
+                + "\n".join(f"- {failure}" for failure in failures)
+            )
+
+    def _emit_headers(
+        self,
+        f,
+        extra_include_header_list,
+        pre_host_include_header_list=None,
+    ):
+        """Emit C header includes."""
+        f.write("// Auto-generated offload_hw_bingo.h\n")
+        f.write("#pragma once\n")
+        f.write('#include "libbingo/bingo_api.h"\n')
+        for include in pre_host_include_header_list or []:
+            f.write(f'#include "{include}"\n')
+        f.write('#include "host.h"\n')
+        for include in extra_include_header_list:
+            f.write(f'#include "{include}"\n')
+        f.write("\n")
+
+    def _emit_task_desc_and_mappings(self, f, chiplet_id):
+        """Emit task description and ID mapping lists."""
+        f.write(f"        uint32_t num_total_tasks = {len(self.node_list)};\n")
+        f.write("        // Task Description List\n")
+        task_desc_str = self.bingo_emit_task_desc_list(chiplet_id)
+        indented_task_desc = "\n".join(
+            ["        " + line for line in task_desc_str.splitlines()]
+        )
+        f.write(f"{indented_task_desc}\n")
+
+        f.write("        // Task ID Mapping Lists\n")
+        mapping_str = self.bingo_emit_task_id_mapping_lists(chiplet_id)
+        indented_mapping = "\n".join(
+            ["        " + line for line in mapping_str.splitlines()]
+        )
+        f.write(f"{indented_mapping}\n")
+
+    def _emit_memory_allocations(self, f, chiplet_id, sorted_handles, handle_name_map):
+        """Emit memory allocation calls for handles on this chiplet."""
+        local_handles = [h for h in sorted_handles if h.chip_id == chiplet_id]
+        if local_handles:
+            f.write("        // 1. Memory Allocations\n")
+            for h in local_handles:
+                c_var = handle_name_map[h]
+                if getattr(h, "condition", None):
+                    f.write(f"        #if {h.condition}\n")
+                alloc_call = ""
+                if h.mem_level == "L1":
+                    alloc_call = (
+                        f"bingo_l1_alloc(0x{h.chip_id:02x}, {h.cluster_id}, {h.size})"
+                    )
+                elif h.mem_level == "L2":
+                    alloc_call = f"bingo_l2_alloc(0x{h.chip_id:02x}, {h.size})"
+                else:  # L3
+                    alloc_call = f"bingo_l3_alloc(0x{h.chip_id:02x}, {h.size})"
+
+                alignment = getattr(h, "alignment", None)
+                if alignment is None:
+                    f.write(f"        uint64_t {c_var} = {alloc_call};\n")
+                else:
+                    raw_var = f"{c_var}_raw"
+                    if h.mem_level == "L1":
+                        aligned_alloc_call = (
+                            f"bingo_l1_alloc(0x{h.chip_id:02x}, {h.cluster_id}, "
+                            f"{h.size} + {alignment - 1})"
+                        )
+                    elif h.mem_level == "L2":
+                        aligned_alloc_call = (
+                            f"bingo_l2_alloc(0x{h.chip_id:02x}, "
+                            f"{h.size} + {alignment - 1})"
+                        )
+                    else:
+                        aligned_alloc_call = (
+                            f"bingo_l3_alloc(0x{h.chip_id:02x}, "
+                            f"{h.size} + {alignment - 1})"
+                        )
+                    f.write(f"        uint64_t {raw_var} = {aligned_alloc_call};\n")
+                    f.write(
+                        f"        uint64_t {c_var} = "
+                        f"({raw_var} + {alignment - 1}) & ~((uint64_t){alignment - 1});\n"
+                    )
+                if getattr(h, "condition", None):
+                    f.write("        #endif\n")
+            f.write("\n")
+
+    def _emit_list_allocations(self, f, chiplet_id):
+        """Emit allocations for device/host argument and kernel lists."""
+        f.write(f"        // 2. Prepare device/host arg/kernel lists\n")
+        f.write(
+            f"        uint32_t* device_arg_list_chip_{chiplet_id:02x} = (uint32_t*)bingo_l3_alloc(0x{chiplet_id:02x}, num_dev_tasks_chip_{chiplet_id:02x} * sizeof(uint32_t));\n"
+        )
+        f.write(
+            f"        uint32_t* device_kernel_list_chip_{chiplet_id:02x} = (uint32_t*)bingo_l3_alloc(0x{chiplet_id:02x}, num_dev_tasks_chip_{chiplet_id:02x} * sizeof(uint32_t));\n"
+        )
+        f.write(
+            f"        uint64_t* host_arg_list_chip_{chiplet_id:02x} = (uint64_t*)bingo_l3_alloc(0x{chiplet_id:02x}, num_host_tasks_chip_{chiplet_id:02x} * sizeof(uint64_t));\n"
+        )
+        f.write(
+            f"        uint64_t* host_kernel_list_chip_{chiplet_id:02x} = (uint64_t*)bingo_l3_alloc(0x{chiplet_id:02x}, num_host_tasks_chip_{chiplet_id:02x} * sizeof(uint64_t));\n\n"
+        )
+
+    def _emit_task_initialization(
+        self,
+        f,
+        chiplet_id,
+        sorted_nodes,
+        handle_name_map,
+    ):
+        """Emit initialization for task arguments + per-kernel scratchpad."""
+        f.write("        // 3. Task Arguments Init\n")
+
+        local_nodes = [
+            node for node in sorted_nodes if node.assigned_chiplet_id == chiplet_id
+        ]
+
+        # Pass 0: Pre-allocate ALL scratchpads so gating node scratchpad C vars
+        # are available when expert nodes reference them via SW guard.
+        f.write("        // 3a. Pre-allocate scratchpads for all tasks\n")
+        for node in local_nodes:
+            kernel_name = node.kernel_name
+            is_device = kernel_name and kernel_name.startswith("__snax")
+            is_host = kernel_name and kernel_name.startswith("__host")
+            if not (is_device or is_host):
+                continue
+            if is_device:
+                sp_var = f"sp_dev_{node.node_id}"
+                f.write(
+                    f"        bingo_kernel_scratchpad_t* {sp_var} = (bingo_kernel_scratchpad_t*)bingo_l1_alloc(0x{chiplet_id:02x}, {node.assigned_cluster_id}, BINGO_KERNEL_SCRATCHPAD_SIZE);\n"
+                )
+            else:
+                sp_var = f"sp_host_{node.node_id}"
+                f.write(
+                    f"        bingo_kernel_scratchpad_t* {sp_var} = (bingo_kernel_scratchpad_t*)bingo_l3_alloc(0x{chiplet_id:02x}, BINGO_KERNEL_SCRATCHPAD_SIZE);\n"
+                )
+            node._scratchpad_c_var = sp_var
+        f.write("\n")
+
+        # The device symbol table stays fixed for the lifetime of this graph.
+        # Resolve each kernel once, even when many expert slots use it.
+        kernel_addresses = {}
+        dev_task_idx = 0
+        host_task_idx = 0
+
+        for node in local_nodes:
+            kernel_name = node.kernel_name
+            is_device = kernel_name and kernel_name.startswith("__snax")
+            is_host = kernel_name and kernel_name.startswith("__host")
+
+            if not (is_device or is_host):
+                continue
+
+            f.write(
+                f"        // Node ID: {node.node_id} {node.node_name} ({kernel_name})\n"
+            )
+
+            # Scratchpad already allocated in pass 0 above
+            sp_var = node._scratchpad_c_var
+            sp_cast = (
+                f"(uint32_t)(uintptr_t){sp_var}"
+                if is_device
+                else f"(uint64_t)(uintptr_t){sp_var}"
+            )
+
+            args_struct_type = ""
+            if node.kernel_args:
+                args_struct_type = node.kernel_args.get_struct_name()
+                # Set scratchpad C expression so get_c_field_assignments_with_scratchpad includes it
+                node.kernel_args._scratchpad_c_expr = sp_cast
+
+            if is_device:
+                args_var = f"args_dev_chip{chiplet_id:02x}_{node.node_id}"
+
+                if node.kernel_args:
+                    # Use arg_storage_addr when provided (e.g. shared dynamic-slot region),
+                    # otherwise fall back to a fresh bingo_l1_alloc.
+                    _storage_expr = (
+                        node.kernel_args.get_arg_storage_expr(handle_name_map)
+                        if hasattr(node.kernel_args, "get_arg_storage_expr")
+                        and getattr(node.kernel_args, "arg_storage_addr", None)
+                        is not None
+                        else None
+                    )
+                    if _storage_expr is not None:
+                        _init_storage_expr = (
+                            node.kernel_args.get_arg_init_storage_expr(handle_name_map)
+                            if hasattr(node.kernel_args, "get_arg_init_storage_expr")
+                            else _storage_expr
+                        )
+                        f.write(
+                            f"        {args_struct_type}* {args_var} = ({args_struct_type}*)({_init_storage_expr});\n"
+                        )
+                    else:
+                        _init_storage_expr = None
+                        f.write(
+                            f"        {args_struct_type}* {args_var} = ({args_struct_type}*)bingo_l1_alloc(0x{chiplet_id:02x}, {node.assigned_cluster_id}, sizeof({args_struct_type}));\n"
+                        )
+                    field_assignments = (
+                        node.kernel_args.get_c_field_assignments_with_scratchpad(
+                            handle_name_map
+                        )
+                    )
+                    for field, value in field_assignments.items():
+                        if field.startswith("#"):
+                            f.write(f"        {field}\n")
+                        else:
+                            f.write(f"        {args_var}->{field} = {value};\n")
+                    # Wire pred_scratchpad_addr for auto-inserted gating nodes
+                    if hasattr(node, "_pred_source_node") and node._pred_source_node:
+                        pred_sp = node._pred_source_node._scratchpad_c_var
+                        f.write(
+                            f"        {args_var}->pred_scratchpad_addr = (uint32_t)(uintptr_t){pred_sp};\n"
+                        )
+                    if _storage_expr is not None and _init_storage_expr != _storage_expr:
+                        f.write(
+                            f"        sys_dma_blk_memcpy(get_current_chip_id(), (uint64_t)({_storage_expr}), (uint64_t)chiplet_addr_transform_full(get_current_chip_id(), (uint64_t)({_init_storage_expr})), sizeof({args_struct_type}));\n"
+                        )
+                    f.write(
+                        f"        device_arg_list_chip_{chiplet_id:02x}[{dev_task_idx}] = (uint32_t)(uintptr_t){_storage_expr if _storage_expr is not None else args_var};\n"
+                    )
+                else:
+                    if "exit" in kernel_name:
+                        f.write(
+                            f"        __snax_bingo_kernel_exit_args_t* {args_var} = (__snax_bingo_kernel_exit_args_t*)bingo_l1_alloc(0x{chiplet_id:02x}, {node.assigned_cluster_id}, sizeof(__snax_bingo_kernel_exit_args_t));\n"
+                        )
+                        f.write(f"        {args_var}->exit_code = 0;\n")
+                        f.write(f"        {args_var}->scratchpad_ptr = {sp_cast};\n")
+                        f.write(
+                            f"        device_arg_list_chip_{chiplet_id:02x}[{dev_task_idx}] = (uint32_t)(uintptr_t){args_var};\n"
+                        )
+                    else:
+                        f.write(
+                            f"        device_arg_list_chip_{chiplet_id:02x}[{dev_task_idx}] = 0;\n"
+                        )
+
+                if kernel_name not in kernel_addresses:
+                    address = f"kernel_addr_{chiplet_id:02x}_{dev_task_idx}"
+                    kernel_addresses[kernel_name] = address
+                    f.write(
+                        f'        const uint32_t {address} = get_device_function("{kernel_name}");\n'
+                        f'        if ({address} == 0xBAADF00Du) return 1;\n'
+                    )
+                f.write(
+                    f"        device_kernel_list_chip_{chiplet_id:02x}[{dev_task_idx}] = "
+                    f"{kernel_addresses[kernel_name]};\n"
+                )
+                dev_task_idx += 1
+
+            elif is_host:
+                args_var = f"args_host_chip{chiplet_id:02x}_{node.node_id}"
+
+                if node.kernel_args:
+                    f.write(
+                        f"        {args_struct_type}* {args_var} = ({args_struct_type}*)bingo_l3_alloc(0x{chiplet_id:02x}, sizeof({args_struct_type}));\n"
+                    )
+                    field_assignments = (
+                        node.kernel_args.get_c_field_assignments_with_scratchpad(
+                            handle_name_map
+                        )
+                    )
+                    for field, value in field_assignments.items():
+                        if field.startswith("#"):
+                            f.write(f"        {field}\n")
+                        else:
+                            f.write(f"        {args_var}->{field} = {value};\n")
+                    # Wire pred_scratchpad_addr for auto-inserted gating nodes
+                    if hasattr(node, "_pred_source_node") and node._pred_source_node:
+                        pred_sp = node._pred_source_node._scratchpad_c_var
+                        f.write(
+                            f"        {args_var}->pred_scratchpad_addr = (uint64_t)(uintptr_t){pred_sp};\n"
+                        )
+                    f.write(
+                        f"        host_arg_list_chip_{chiplet_id:02x}[{host_task_idx}] = (uint64_t)(uintptr_t){args_var};\n"
+                    )
+                    if hasattr(node.kernel_args, "get_post_init_code"):
+                        for line in node.kernel_args.get_post_init_code(
+                            args_var, handle_name_map
+                        ):
+                            f.write(f"        {line}\n")
+                else:
+                    if "exit" in kernel_name:
+                        f.write(
+                            f"        __host_bingo_kernel_exit_args_t* {args_var} = (__host_bingo_kernel_exit_args_t*)bingo_l3_alloc(0x{chiplet_id:02x}, sizeof(__host_bingo_kernel_exit_args_t));\n"
+                        )
+                        f.write(f"        {args_var}->exit_code = 0;\n")
+                        f.write(f"        {args_var}->scratchpad_ptr = {sp_cast};\n")
+                        f.write(
+                            f"        host_arg_list_chip_{chiplet_id:02x}[{host_task_idx}] = (uint64_t)(uintptr_t){args_var};\n"
+                        )
+                    else:
+                        f.write(
+                            f"        host_arg_list_chip_{chiplet_id:02x}[{host_task_idx}] = 0;\n"
+                        )
+
+                f.write(
+                    f"        host_kernel_list_chip_{chiplet_id:02x}[{host_task_idx}] = (uint64_t)(uintptr_t)&{kernel_name};\n"
+                )
+                host_task_idx += 1
+
+    def _emit_scheduler_launch(self, f, chiplet_id):
+        """Emit the scheduler initialization and launch calls."""
+        f.write("\n")
+        f.write(
+            f"        bingo_hw_scheduler_init((uint64_t)(uintptr_t)device_arg_list_chip_{chiplet_id:02x},\n"
+        )
+        f.write(
+            f"                                (uint64_t)(uintptr_t)device_kernel_list_chip_{chiplet_id:02x},\n"
+        )
+        f.write(
+            f"                                num_dev_tasks_chip_{chiplet_id:02x},\n"
+        )
+        f.write(
+            f"                                (uint64_t)(uintptr_t)global_task_id_to_dev_task_id_chip_{chiplet_id:02x},\n"
+        )
+        f.write(f"                                num_total_tasks,\n")
+        f.write(
+            f"                                (uint64_t)(uintptr_t)bingo_hw_scheduler_task_desc_list_chip_{chiplet_id:02x},\n"
+        )
+        f.write(
+            f"                                bingo_hw_scheduler_num_task_desc_chip_{chiplet_id:02x});\n\n"
+        )
+
+        f.write(
+            f"        uint32_t err = bingo_hw_scheduler(host_arg_list_chip_{chiplet_id:02x},\n"
+        )
+        f.write(
+            f"                                          host_kernel_list_chip_{chiplet_id:02x},\n"
+        )
+        f.write(
+            f"                                          global_task_id_to_host_task_id_chip_{chiplet_id:02x});\n"
+        )
+        f.write(f"        if (err) return err;\n")
+
+    def bingo_emit_offload_c_code(
+        self,
+        extra_include_header_list: list[str],
+        output_path: str,
+        app_name: str,
+        pre_host_include_header_list: list[str] | None = None,
+    ) -> None:
+        """Emit the offload_hw_bingo.h file with kernel_execution logic."""
+
+        # 1. Collect Handles
+        sorted_nodes = sorted(self.node_list, key=lambda n: n.node_id)
+        sorted_handles, handle_name_map = self._collect_memory_handles(sorted_nodes)
+        self._validate_kernel_core_assignments(sorted_nodes)
+        self._validate_memory_handles(sorted_handles)
+
+        # 2. Start emitting C code
+        with open(output_path, "w") as f:
+            # Step 1: Emit Headers
+            self._emit_headers(
+                f,
+                extra_include_header_list,
+                pre_host_include_header_list,
+            )
+
+            # Step 3: Emit kernel_execution function structure
+            f.write("int kernel_execution(){\n")
+            f.write("    check_kernel_tab_ready();\n")
+            f.write("    uint32_t current_chip_id = get_current_chip_id();\n")
+
+            # Step 4: Iterate over each chiplet to generate isolated blocks
+            for chiplet_id in self.chiplet_ids:
+                f.write(f"    if (current_chip_id == 0x{chiplet_id:02x}) {{\n")
+
+                # A. Emit Task Description and Mapping Lists
+                self._emit_task_desc_and_mappings(f, chiplet_id)
+
+                # B. Emit Memory Allocations
+                self._emit_memory_allocations(
+                    f, chiplet_id, sorted_handles, handle_name_map
+                )
+
+                # C. Emit List Allocations
+                self._emit_list_allocations(f, chiplet_id)
+
+                # D. Emit Task Initialization
+                self._emit_task_initialization(
+                    f,
+                    chiplet_id,
+                    sorted_nodes,
+                    handle_name_map,
+                )
+
+                # E. Emit Scheduler Launch
+                self._emit_scheduler_launch(f, chiplet_id)
+
+                f.write("    }\n")
+
+            f.write("    return 0;\n")
+            f.write("}\n")
+
+    def bingo_compile_dfg(
+        self,
+        app_name: str,
+        output_dir: str,
+        output_file_name: str,
+        extra_include_header_list: list[str] | None,
+        pre_host_include_header_list: list[str] | None = None,
+        compact_routed_dependencies: bool = False,
+    ) -> None:
+        """Compile the DFG by assigning dep info and emitting C code."""
+        # 1. Transformations
+        # Add Entry Node
+        self.bingo_transform_dfg_add_entry_node()
+        # Add Exit Nodes
+        self.bingo_transform_dfg_add_exit_nodes()
+        # Add Dummy Set/Check Nodes
+        self.bingo_transform_add_resource_sequencing_edges()
+        queues = self.bingo_compact_routed_dependencies() if compact_routed_dependencies else {}
+        self.bingo_transform_dfg_add_dummy_set_nodes()
+        self.bingo_transform_chain_dummy_sets_before_resource_successors()
+        self.bingo_transform_dfg_add_dummy_check_nodes()
+        if queues:
+            emitted = {chip: self._resource_balanced_topological_sort(chip)
+                       for chip in self.chiplet_ids}
+            for (chip, cluster, core), expected in queues.items():
+                members = set(expected)
+                if [n for n in emitted[chip] if n in members] != expected:
+                    raise ValueError(f"Routed FIFO order changed on {chip}/{cluster}/{core}")
+        # Assign Dep Info
+        self.bingo_assign_normal_node_dep_set_info()
+        self.bingo_assign_normal_node_dep_check_info()
+        self.bingo_transform_dfg_allocate_dep_tags(DEP_TAG_WIDTH)
+
+        # 2. Emit C Code
+        self.bingo_emit_offload_c_code(
+            app_name=app_name,
+            output_path=os.path.join(output_dir, output_file_name),
+            extra_include_header_list=extra_include_header_list,
+            pre_host_include_header_list=pre_host_include_header_list,
+        )
